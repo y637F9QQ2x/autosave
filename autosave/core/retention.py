@@ -1,0 +1,200 @@
+"""Which backups to keep: the newest ones, thinned older ones, within a size limit.
+
+Three tiers decide which backups are wanted: the newest ``max_count`` backups,
+the newest backup of each of the last ``keep_hourly`` hours, and the newest backup
+of each of the last ``keep_daily`` days (both measured back from the newest
+backup, so a database that was not touched for a while keeps its history).  This
+is the usual "grandfather-father-son" thinning: recent work is kept in full
+detail, older work at a coarser grain.  The total size limit then applies to the
+wanted backups from the newest to the oldest.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Iterable
+
+__all__ = [
+    "MAX_BACKUPS",
+    "MAX_BYTES",
+    "MAX_DAY_OFFSET",
+    "MAX_TIER",
+    "BackupInfo",
+    "RetentionPlan",
+    "RetentionPolicy",
+]
+
+MAX_BYTES = 2**63 - 1
+MAX_BACKUPS = 1_000_000
+"""Hard cap on the number of backups a policy accepts and on ``max_count``."""
+MAX_TIER = 100_000
+"""Upper bound of ``keep_hourly`` and ``keep_daily``."""
+MAX_DAY_OFFSET = 86_400
+"""Largest ``day_offset`` (seconds east or west of UTC)."""
+_HOUR = 3600
+_DAY = 86_400
+
+
+@dataclass(frozen=True)
+class BackupInfo:
+    """One backup file: its path, size in bytes and time (POSIX seconds)."""
+
+    path: str
+    size: int
+    timestamp: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, str):
+            raise TypeError("path must be a str")
+        if not self.path or "\x00" in self.path:
+            raise ValueError("path must be a non-empty string without NUL characters")
+        if isinstance(self.size, bool) or not isinstance(self.size, int):
+            raise TypeError("size must be an int")
+        if not 0 <= self.size <= MAX_BYTES:
+            raise ValueError("size must be between 0 and 2**63 - 1")
+        if isinstance(self.timestamp, bool) or not isinstance(self.timestamp, (int, float)):
+            raise TypeError("timestamp must be a number")
+        try:
+            timestamp = float(self.timestamp)
+        except OverflowError:
+            raise ValueError("timestamp must be finite") from None
+        if not math.isfinite(timestamp):
+            raise ValueError("timestamp must be finite")
+        object.__setattr__(self, "size", int(self.size))
+        object.__setattr__(self, "timestamp", timestamp)
+
+
+@dataclass(frozen=True)
+class RetentionPlan:
+    """The outcome of :meth:`RetentionPolicy.plan`."""
+
+    keep: tuple[BackupInfo, ...]
+    """Kept backups, newest first."""
+    delete: tuple[BackupInfo, ...]
+    """Backups to delete, oldest first."""
+
+    @property
+    def kept_bytes(self) -> int:
+        return sum(backup.size for backup in self.keep)
+
+
+def _check_limit(value: object, name: str, upper: int) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int or None")
+    if not 0 <= value <= upper:
+        raise ValueError(f"{name} must be between 0 and {upper}")
+    return int(value)
+
+
+@dataclass(frozen=True)
+class RetentionPolicy:
+    """Keep the newest backups, thinned older ones, within ``max_total_bytes``.
+
+    ``max_count`` is the number of newest backups that are always wanted; with
+    ``keep_hourly`` and ``keep_daily`` at 0 (the defaults) nothing older is
+    wanted.  ``keep_hourly`` additionally wants the newest backup of each of that
+    many hours, ``keep_daily`` the newest backup of each of that many days, both
+    counted back from the newest backup.  Hours are UTC hours; days start at
+    midnight ``day_offset`` seconds east of UTC (pass the local UTC offset to get
+    local days).  ``None`` disables ``max_count`` or ``max_total_bytes``.
+
+    Backups are ordered by timestamp (ties broken by path, so the result never
+    depends on input order).  Starting from the newest, wanted backups are kept
+    while the size limit allows it; the first wanted backup that does not fit, and
+    every older one, is deleted, so the size limit never leaves a gap in the kept
+    history.  Backups that are not wanted are deleted.
+
+    Paths passed as ``protect`` are never deleted.  They still count toward
+    ``max_count`` and the size limit, so other backups make room for them.
+    """
+
+    max_count: int | None = 10
+    max_total_bytes: int | None = 500 * 1024 * 1024
+    keep_hourly: int = 0
+    keep_daily: int = 0
+    day_offset: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "max_count", _check_limit(self.max_count, "max_count", MAX_BACKUPS))
+        object.__setattr__(
+            self, "max_total_bytes", _check_limit(self.max_total_bytes, "max_total_bytes", MAX_BYTES)
+        )
+        for name in ("keep_hourly", "keep_daily"):
+            value = _check_limit(getattr(self, name), name, MAX_TIER)
+            if value is None:
+                raise TypeError(f"{name} must be an int")
+            object.__setattr__(self, name, value)
+        offset = self.day_offset
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            raise TypeError("day_offset must be an int")
+        if not -MAX_DAY_OFFSET <= offset <= MAX_DAY_OFFSET:
+            raise ValueError(f"day_offset must be between {-MAX_DAY_OFFSET} and {MAX_DAY_OFFSET} seconds")
+        object.__setattr__(self, "day_offset", int(offset))
+
+    def _wanted(self, newest_first: list[BackupInfo], protected: set[str]) -> set[str]:
+        wanted: set[str] = set()
+        count = len(protected)
+        for backup in newest_first:
+            if backup.path in protected:
+                continue
+            if self.max_count is not None and count >= self.max_count:
+                break
+            wanted.add(backup.path)
+            count += 1
+        if not newest_first:
+            return wanted
+        reference = newest_first[0].timestamp
+        for span, width, offset in ((self.keep_hourly, _HOUR, 0), (self.keep_daily, _DAY, self.day_offset)):
+            if span <= 0:
+                continue
+            newest_bucket = math.floor((reference + offset) / width)
+            seen: set[int] = set()
+            for backup in newest_first:
+                bucket = math.floor((backup.timestamp + offset) / width)
+                if newest_bucket - bucket >= span:
+                    break  # newest first: every later backup is older still
+                if bucket not in seen:
+                    seen.add(bucket)
+                    wanted.add(backup.path)
+        return wanted
+
+    def plan(self, backups: Iterable[BackupInfo], protect: Iterable[str] = ()) -> RetentionPlan:
+        unique: dict[str, BackupInfo] = {}
+        for count, backup in enumerate(backups):
+            if count >= MAX_BACKUPS:
+                raise ValueError(f"more than {MAX_BACKUPS} backups")
+            if not isinstance(backup, BackupInfo):
+                raise TypeError("backups must be BackupInfo objects")
+            seen = unique.get(backup.path)
+            # The same file listed twice is one backup; keep the newest description.
+            if seen is None or (backup.timestamp, backup.size) > (seen.timestamp, seen.size):
+                unique[backup.path] = backup
+        if isinstance(protect, str):
+            protect = (protect,)
+        protected = {path for path in protect if isinstance(path, str)} & set(unique)
+        newest_first = sorted(unique.values(), key=lambda b: (b.timestamp, b.path), reverse=True)
+        wanted = self._wanted(newest_first, protected)
+        total = sum(unique[path].size for path in protected)
+        keep: list[BackupInfo] = []
+        delete: list[BackupInfo] = []
+        full = False
+        for backup in newest_first:
+            if backup.path in protected:
+                keep.append(backup)
+                continue
+            if backup.path in wanted and not full:
+                if self.max_total_bytes is None or total + backup.size <= self.max_total_bytes:
+                    keep.append(backup)
+                    total += backup.size
+                    continue
+                full = True
+            delete.append(backup)
+        delete.reverse()
+        return RetentionPlan(keep=tuple(keep), delete=tuple(delete))
+
+    def apply(self, backups: Iterable[BackupInfo], protect: Iterable[str] = ()) -> list[str]:
+        """Paths of the backups to delete, oldest first."""
+        return [backup.path for backup in self.plan(backups, protect).delete]

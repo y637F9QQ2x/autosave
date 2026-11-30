@@ -1,0 +1,476 @@
+"""End-to-end: backups of manual saves, pausing, Start Automatically, per-file
+settings, recovery commands, clearer feedback and the status report."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+
+import pytest
+
+from autosave.core.layout import PROJECT_BACKUP_SUFFIX, default_backup_dir
+
+MENU = "Autosave\\"
+
+
+def controlled(plugin, clock, wall):
+    adapter = plugin.adapter
+    service = plugin.AutosaveService(
+        config_provider=adapter.read_config,
+        on_event=adapter.log_event,
+        on_notify=adapter.notify_user,
+        runner=adapter.run_in_background,
+        clock=clock,
+        wall_clock=wall,
+        threaded=False,
+    )
+    plugin._SERVICE = service
+    return service
+
+
+def run(bn, name, view):
+    bn.PluginCommand.find(MENU + name)["action"](view)
+
+
+def valid(bn, name, view):
+    return bn.PluginCommand.find(MENU + name)["is_valid"](view)
+
+
+def backups_of(path):
+    folder = default_backup_dir(str(path))
+    return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+
+def text_of(path):
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return b"".join(row[0] for row in connection.execute("SELECT data FROM snapshot")).decode()
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def db_view(bn, tmp_path):
+    return bn.open_database(str(tmp_path / "sample.exe.bndb"))
+
+
+@pytest.fixture
+def binary_view(bn, tmp_path):
+    return bn.open_binary(str(tmp_path / "sample.exe"))
+
+
+# --------------------------------------------------------------- manual saves
+
+
+def test_file_save_makes_a_backup(bn, ui, load_plugin, clock, wall, db_view):
+    """The critical gap: users who save with Ctrl+S used to get no backups at all."""
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    file, frame = ui.simulate_open(db_view)
+    service.run_once()
+    db_view.set_comment_at(0x10, "renamed by hand")
+    ui.simulate_save(file, frame)  # File > Save before the autosave falls due
+    assert service.run_once() == 1
+    (name,) = backups_of(db_view.file.filename)
+    backup = os.path.join(default_backup_dir(db_view.file.filename), name)
+    assert "renamed by hand" in text_of(backup)
+    assert bn.logs("info", "(it was saved outside Autosave)")
+    for _ in range(3):
+        assert service.run_once() == 0  # one backup per save, not one per poll
+    assert len(db_view.file.saves) == 1  # Autosave did not save it again
+
+
+def test_scripted_saves_are_noticed_too(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    ui.simulate_open(db_view)
+    service.run_once()
+    db_view.set_comment_at(0x20, "saved by a script")
+    db_view.file.save_auto_snapshot()  # no UI notification
+    service.run_once()  # sees the change
+    assert service.run_once() == 1  # stable: backed up
+    assert "saved by a script" in text_of(os.path.join(default_backup_dir(db_view.file.filename),
+                                                       backups_of(db_view.file.filename)[0]))
+
+
+def test_saving_a_file_that_is_not_autosaved_makes_no_backup(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    bn.Settings().set_bool("autosave.enabled", False)
+    service = controlled(plugin, clock, wall)
+    file, frame = ui.simulate_open(db_view)
+    ui.simulate_save(file, frame)
+    service.run_once()
+    assert backups_of(db_view.file.filename) == []
+    for notification in ui.notifications():
+        notification.OnAfterSaveFile(None, object(), None)  # unidentifiable: ignored
+    assert not bn.logs("error")
+
+
+# ------------------------------------------------------------------- pausing
+
+
+def test_pause_and_resume_all_files(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    ui.simulate_open(db_view)
+    assert valid(bn, "Pause All Files", db_view) and not valid(bn, "Resume All Files", db_view)
+    run(bn, "Pause All Files", db_view)
+    assert bn.logs("info", "Autosave paused (1 open file): nothing is saved or backed up automatically")
+    assert not valid(bn, "Pause All Files", db_view) and valid(bn, "Resume All Files", db_view)
+    db_view.set_comment_at(0x30, "experiment")
+    service.run_once()
+    clock.advance(10_000)
+    assert service.run_once() == 0 and db_view.file.saves == []
+    run(bn, "Show Status", db_view)
+    assert "paused \\(Pause All Files\\)" in bn.reports[-1]["contents"]
+    assert "All files are paused" in bn.reports[-1]["contents"]
+    run(bn, "Resume All Files", db_view)
+    assert bn.logs("info", "Autosave resumed (1 open file).")
+    service.run_once()
+    clock.advance(300)
+    assert service.run_once() == 1 and len(db_view.file.saves) == 1
+
+
+# -------------------------------------------------------- Start Automatically
+
+
+def test_turning_start_automatically_off_stops_open_files(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    ui.simulate_open(db_view)
+    chosen = bn.open_database(str(tmp_path / "chosen.bndb"))
+    ui.simulate_open(chosen)
+    run(bn, "Enable for This File", chosen)  # explicitly enabled as well
+    bn.Settings().set_bool("autosave.enabled", False)
+    clock.advance(10)
+    service.run_once()
+    assert not service.contains(db_view.file.session_id)
+    assert service.contains(chosen.file.session_id)
+    assert bn.logs("info", "Autosave stopped for sample.exe.bndb: Start Automatically was turned off.")
+    db_view.set_comment_at(0x40, "x")
+    clock.advance(10_000)
+    service.run_once()
+    assert db_view.file.saves == []
+
+
+def test_turning_start_automatically_on_picks_up_open_files(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    bn.Settings().set_bool("autosave.enabled", False)
+    service = controlled(plugin, clock, wall)
+    file, frame = ui.simulate_open(db_view)
+    assert len(service) == 0
+    bn.Settings().set_bool("autosave.enabled", True)
+    clock.advance(10)
+    service.run_once()
+    assert service.adopting
+    ui.simulate_activity(frame)  # the user works in the open file
+    assert service.is_automatic(db_view.file.session_id)
+
+
+def test_files_disabled_by_hand_are_not_picked_up_again(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    bn.Settings().set_bool("autosave.enabled", False)
+    service = controlled(plugin, clock, wall)
+    file, frame = ui.simulate_open(db_view)
+    run(bn, "Enable for This File", db_view)
+    run(bn, "Disable for This File", db_view)
+    bn.Settings().set_bool("autosave.enabled", True)
+    clock.advance(10)
+    service.run_once()
+    ui.simulate_activity(frame)
+    assert not service.contains(db_view.file.session_id)
+    run(bn, "Show Status", db_view)
+    assert "Disable for This File was used" in bn.reports[-1]["contents"]
+    ui.simulate_after_close(file, frame)
+    assert not service.opted_out(db_view.file.session_id)
+
+
+def test_a_file_can_opt_out_with_its_own_setting(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    assert bn.Settings().set_bool("autosave.enabled", False, db_view, bn.SettingsScope.SettingsResourceScope)
+    ui.simulate_open(db_view)
+    assert len(service) == 0
+    other = bn.open_database(str(tmp_path / "other.bndb"))
+    ui.simulate_open(other)
+    assert service.is_automatic(other.file.session_id)
+    run(bn, "Show Status", db_view)
+    assert "Start Automatically is off for it" in bn.reports[-1]["contents"]
+
+
+def test_per_file_save_delay(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    bn.Settings().set_integer("autosave.intervalSeconds", 1200, db_view, bn.SettingsScope.SettingsResourceScope)
+    ui.simulate_open(db_view)
+    db_view.set_comment_at(0x50, "x")
+    service.run_once()
+    assert service.status(db_view.file.session_id).seconds_until_save == 1200
+    run(bn, "Enable for This File", db_view)
+    assert bn.logs("info", "Autosave is already enabled for sample.exe.bndb.")
+
+
+def test_trim_snapshots_reaches_binary_ninja(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    bn.Settings().set_bool("autosave.trimSnapshots", True)
+    service = controlled(plugin, clock, wall)
+    ui.simulate_open(db_view)
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    assert db_view.file.save_settings[-1].is_option_set(bn.SaveOption.TrimSnapshots)
+    assert db_view.file.progress_reports  # progress was reported while saving
+
+
+# ------------------------------------------------------------------ feedback
+
+
+def test_enabling_a_file_without_a_database_warns(bn, ui, load_plugin, clock, wall, binary_view, tmp_path):
+    plugin = load_plugin()
+    controlled(plugin, clock, wall)
+    run(bn, "Enable for This File", binary_view)
+    assert bn.logs("info", "Autosave enabled for sample.exe")
+    (box,) = bn.message_boxes
+    assert box["text"].startswith("Autosave is enabled for sample.exe, but it cannot save it yet.")
+    assert "Save it once (File > Save)" in box["text"] and box["icon"] == bn.MessageBoxIcon.WarningIcon
+    bn.Settings().set_bool("autosave.createDatabase", True)
+    with open(binary_view.file.filename + ".bndb", "wb") as handle:
+        handle.write(b"taken")
+    run(bn, "Save and Back Up Now", binary_view)
+    assert "already exists and is never overwritten" in bn.message_boxes[-1]["text"]
+    project = bn.FakeBinaryView(b"", file=bn.FakeFileMetadata(str(tmp_path / "p.bin"), project_file=object()),
+                                view_type="PE")
+    run(bn, "Save and Back Up Now", project)
+    assert "belongs to a project" in bn.message_boxes[-1]["text"]
+
+
+def test_save_now_says_when_backups_are_off(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    bn.Settings().set_bool("autosave.backupsEnabled", False)
+    service = controlled(plugin, clock, wall)
+    run(bn, "Save and Back Up Now", db_view)
+    assert bn.logs("info", "Autosave: Saving (backups are turned off) sample.exe.bndb...")
+    service.run_once()
+    assert bn.message_boxes[-1]["text"] == (
+        "Autosave saved sample.exe.bndb. No backup was made: Keep Rolling Backups is turned off.")
+    assert backups_of(db_view.file.filename) == []
+
+
+def test_save_now_failures_are_shown(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    db_view.file.fail_saves = 1
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    box = bn.message_boxes[-1]
+    assert box["text"] == "Autosave could not save sample.exe.bndb." and box["icon"] == bn.MessageBoxIcon.ErrorIcon
+
+
+# --------------------------------------------------------------- status report
+
+
+def test_status_report_explains_everything(bn, ui, load_plugin, clock, wall, db_view, binary_view, monkeypatch):
+    plugin = load_plugin()
+    bn.Settings().set_bool("autosave.backupsEnabled", False)
+    service = controlled(plugin, clock, wall)
+    ui.simulate_open(db_view)
+    service.run_once()
+    run(bn, "Show Status", binary_view)
+    report = bn.reports[-1]
+    contents = report["contents"]
+    assert "Keep Rolling Backups is off: no backups are made." in contents
+    assert "Backups kept per database: the newest 10 backups, one per hour for 24 hours and one per day for 7 days" in contents
+    assert "| sample\\.exe | not autosaved | \\- | \\- | \\- |" in contents  # the current file is listed too
+    assert "* Not autosaved: sample\\.exe has no database yet" in contents
+    assert "turned off" in contents and "Backups on disk: none yet" in contents
+    assert "  Why: sample.exe has no database yet" in report["plaintext"]
+    bn.Settings().set_bool("autosave.enabled", False)
+    run(bn, "Show Status", db_view)
+    assert "Start Automatically is off: files are autosaved only after" in bn.reports[-1]["contents"]
+
+
+def test_status_report_without_ui_notifications(bn, load_plugin, monkeypatch, db_view):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "binaryninjaui", None)
+    plugin = load_plugin()
+    run(bn, "Show Status", db_view)
+    contents = bn.reports[-1]["contents"]
+    assert "Autosave is off in this session: it could not subscribe" in contents
+    assert "Autosave is off in this session \\(see above\\)" in contents
+    assert plugin is not None
+
+
+def test_status_report_reasons_for_files_that_are_not_autosaved(bn, load_plugin, clock, wall, db_view, monkeypatch):
+    plugin = load_plugin()
+    controlled(plugin, clock, wall)
+    run(bn, "Show Status", db_view)
+    assert "It was opened before Autosave was ready" in bn.reports[-1]["contents"]
+    bn.set_ui_enabled(False)
+    run(bn, "Show Status", db_view)
+    assert "Only files opened in the user interface are autosaved automatically" in bn.reports[-1]["contents"]
+    run(bn, "Show Status", object())  # a broken view: the report still appears
+    assert len(bn.reports) == 3
+
+
+def test_status_report_lists_backups_on_disk(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    ui.simulate_open(db_view)
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    wall.advance(120)
+    run(bn, "Show Status", db_view)
+    contents = bn.reports[-1]["contents"]
+    assert "| 2 made, 2 kept |" in contents  # the baseline and the saved state
+    assert "* Backups on disk: 2 \\(" in contents
+    assert "* Backup from before the first autosave: " in contents
+    assert " ago \\(" in contents  # relative, local times
+
+
+# ------------------------------------------------------------------ recovery
+
+
+def test_open_backup_folder(bn, ui, load_plugin, clock, wall, db_view, binary_view):
+    from PySide6 import QtGui
+
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    assert not valid(bn, "Open Backup Folder", binary_view) and valid(bn, "Open Backup Folder", db_view)
+    run(bn, "Open Backup Folder", binary_view)
+    assert bn.message_boxes[-1]["text"] == "sample.exe has no database yet, so there are no backups of it."
+    run(bn, "Open Backup Folder", db_view)
+    folder = default_backup_dir(db_view.file.filename)
+    assert bn.message_boxes[-1]["text"] == f"There are no backups of sample.exe.bndb yet. They will be kept in:\n\n{folder}"
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    count = len(bn.message_boxes)
+    run(bn, "Open Backup Folder", db_view)
+    assert QtGui.QDesktopServices.opened[-1].local_path == folder and len(bn.message_boxes) == count
+    QtGui.QDesktopServices.succeed = False
+    run(bn, "Open Backup Folder", db_view)
+    assert bn.message_boxes[-1]["text"] == f"The backups of sample.exe.bndb are in:\n\n{folder}"
+
+
+def test_restore_a_backup(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    db_view.set_comment_at(0x10, "first version")
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    db_view.set_comment_at(0x10, "second version")
+    wall.advance(3600)
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    wall.advance(60)
+    target = tmp_path / "restored"
+    bn.queue_answers("get_choice_input", 1)  # the older of the two saved versions
+    bn.queue_answers("get_save_filename_input", str(target))
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    run(bn, "Restore a Backup...", db_view)
+    name, args = bn.interaction_calls[0]
+    assert name == "get_choice_input" and args[1] == "Restore a Backup"
+    newest, older, baseline = args[2]
+    assert newest.endswith("(1 min ago), 8.0 KiB")  # local time, age and size
+    # The baseline and the first save were made within the same second: their file
+    # names tell them apart.
+    assert older.startswith(baseline.split(" - ")[0]) and " - sample.exe.20270115T080000.001Z.bndb" in older
+    assert baseline.endswith("(1 h 1 min ago), 8.0 KiB - sample.exe.20270115T080000.000Z.bndb")
+    save_call = bn.interaction_calls[1]
+    assert save_call[0] == "get_save_filename_input" and save_call[1][1] == "bndb"
+    assert os.path.basename(save_call[1][2]).startswith("sample.exe.restored-")
+    assert os.path.dirname(save_call[1][2]) == str(tmp_path)  # next to the database
+    restored = str(target) + ".bndb"
+    assert "first version" in text_of(restored) and "second version" not in text_of(restored)
+    assert "second version" in text_of(db_view.file.filename)  # the open database is untouched
+    box = bn.message_boxes[-1]
+    assert box["text"].startswith("The backup of sample.exe.bndb from ") and box["text"].endswith("Open it now?")
+    assert box["buttons"] == bn.MessageBoxButtonSet.YesNoButtonSet
+    assert ui.UIContext.opened == [restored]
+
+
+def test_restore_a_backup_can_be_abandoned_at_every_step(bn, ui, load_plugin, clock, wall, db_view, binary_view):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    run(bn, "Restore a Backup...", binary_view)
+    assert bn.message_boxes[-1]["text"] == "sample.exe has no database yet, so there are no backups of it."
+    run(bn, "Restore a Backup...", db_view)
+    assert bn.message_boxes[-1]["text"].startswith("No backups of sample.exe.bndb were found in:")
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    boxes = len(bn.message_boxes)
+    run(bn, "Restore a Backup...", db_view)  # the choice is cancelled
+    bn.queue_answers("get_choice_input", 0)
+    run(bn, "Restore a Backup...", db_view)  # the file name is cancelled
+    bn.queue_answers("get_choice_input", 7)
+    run(bn, "Restore a Backup...", db_view)  # an index that does not exist
+    assert len(bn.message_boxes) == boxes and bn.BackgroundTaskThread.started[-1].progress_history[0].startswith(
+        "Autosave: saving")
+    bn.queue_answers("get_choice_input", 0)
+    bn.queue_answers("get_save_filename_input", db_view.file.filename)
+    run(bn, "Restore a Backup...", db_view)
+    assert "never replaces the open database" in bn.message_boxes[-1]["text"]
+
+
+def test_restore_failures_and_declining_to_open(bn, ui, load_plugin, clock, wall, db_view, tmp_path, monkeypatch):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    bn.queue_answers("get_choice_input", 0)
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "copy.bndb").encode())
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    run(bn, "Restore a Backup...", db_view)
+    assert os.path.isfile(tmp_path / "copy.bndb") and ui.UIContext.opened == []
+    bn.queue_answers("get_choice_input", 0)
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "missing-folder" / "copy.bndb"))
+    run(bn, "Restore a Backup...", db_view)
+    assert bn.message_boxes[-1]["text"].startswith("Autosave could not restore the backup of sample.exe.bndb: ")
+    assert bn.message_boxes[-1]["icon"] == bn.MessageBoxIcon.ErrorIcon
+    ui.UIContext.active = False
+    bn.queue_answers("get_choice_input", 0)
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "again.bndb"))
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    run(bn, "Restore a Backup...", db_view)
+    assert bn.message_boxes[-1]["text"].startswith("Open the restored copy with File > Open:")
+    monkeypatch.setattr(plugin.adapter, "show_message", lambda level, text: (_ for _ in ()).throw(RuntimeError("x")))
+    plugin._after_restore("x", plugin.BackupInfo("/b/x", 1, 0.0), "/t", "boom")
+    assert bn.logs("error", "Autosave Restore a Backup failed")
+
+
+def test_restored_copies_of_project_files_go_next_to_the_project(bn, ui, load_plugin, clock, wall, tmp_path):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    project_dir = tmp_path / "Case.bnpr"
+    view = bn.open_project_database(str(project_dir))
+    file, frame = ui.simulate_open(view)
+    run(bn, "Save and Back Up Now", view)
+    service.run_once()
+    folder = os.path.join(str(project_dir) + PROJECT_BACKUP_SUFFIX, view.file.project_file.id)
+    assert len(os.listdir(folder)) == 2
+    assert sorted(os.listdir(project_dir / "data" / "4c")) == ["4c9a01e2b7d34f0e"]
+    bn.queue_answers("get_choice_input", 0)
+    run(bn, "Restore a Backup...", view)
+    suggested = bn.interaction_calls[-1][1][2]
+    assert os.path.dirname(suggested) == str(tmp_path)
+    assert os.path.basename(suggested).startswith("malware.exe.restored-") and suggested.endswith(".bndb")
+
+
+def test_restore_names_survive_odd_timestamps(load_plugin):
+    plugin = load_plugin()
+    location = plugin.BackupLocation(database_path="/w/a.bndb", directory="/w/a.bndb.backups", name="a.bndb")
+    name = plugin._restore_name(location, plugin.BackupInfo("/b/x", 1, 1e18), False)
+    assert name.endswith("a.restored-backup.bndb")
+    assert plugin._same_file("a\x00b", "a\x00b") is True
+
+
+def test_the_baseline_is_marked_in_the_restore_list(bn, ui, load_plugin, clock, wall, db_view):
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    ui.simulate_open(db_view)
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    wall.advance(30)
+    run(bn, "Restore a Backup...", db_view)  # cancelled at the choice
+    newest, baseline = bn.interaction_calls[-1][1][2]
+    assert baseline.endswith(", as opened (before the first autosave)")
+    assert " - " not in newest and " - " not in baseline  # now distinguishable without file names
