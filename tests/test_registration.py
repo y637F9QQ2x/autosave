@@ -64,7 +64,7 @@ def test_registers_under_a_random_package_name(package_name):
     assert not bn.logs("warn") and not bn.logs("error")
     # The modules really live under the random name: nothing was hardcoded.
     for module in ("autosave", "autosave.plugin", "autosave.bn_adapter", "autosave.core.scheduler",
-                   "autosave.core.rotation", "autosave.core.retention"):
+                   "autosave.storage.rotation", "autosave.core.retention"):
         assert f"{package_name}.{module}" in sys.modules
 
 
@@ -99,6 +99,41 @@ def test_other_import_errors_reach_binary_ninja(package_name, monkeypatch):
         _load_root(package_name)
     assert caught.value.name == broken
     assert bn.PluginCommand.registered == []
+
+
+class _FailingImport:
+    """A meta path finder whose module raises ``error`` while it is imported."""
+
+    def __init__(self, fullname: str, error: ImportError) -> None:
+        self.fullname = fullname
+        self.error = error
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != self.fullname:
+            return None
+        return importlib.util.spec_from_loader(fullname, self)
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ImportError("cannot import a helper"), ImportError("no Qt bindings", name="binaryninjaui")],
+    ids=["without-a-name", "binaryninjaui"],
+)
+def test_import_errors_other_than_a_missing_binaryninja_surface(package_name, monkeypatch, error):
+    """Inside a package only a missing binaryninja is tolerated: an ImportError without a
+    module name, or one for binaryninjaui, is a bug in the plugin and must not vanish."""
+    finder = _FailingImport(f"{package_name}.autosave.bn_adapter", error)
+    monkeypatch.setattr(sys, "meta_path", [finder] + sys.meta_path)
+    with pytest.raises(ImportError) as caught:
+        _load_root(package_name)
+    assert caught.value is error
+    assert bn.PluginCommand.registered == [] and bn.Settings.schema == {}
 
 
 def test_a_stand_alone_import_of_the_entry_point_is_tolerated(package_name):

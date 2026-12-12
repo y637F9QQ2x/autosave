@@ -9,7 +9,8 @@ try:
 
     _r()
 except ImportError as _exc:
-    # Tolerate only a missing Binary Ninja API (tests, linters) or an import of
-    # this file outside any package; a broken plugin module must surface.
-    if _exc.name is not None and _exc.name.split(".")[0] not in ("binaryninja", "binaryninjaui"):
+    # Tolerate only an import of this file outside any package (tools, linters)
+    # or a missing Binary Ninja API; inside Binary Ninja every other import
+    # problem of the plugin must surface.
+    if __package__ and (_exc.name or "").partition(".")[0] != "binaryninja":
         raise

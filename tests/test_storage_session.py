@@ -6,14 +6,14 @@ import os
 
 import pytest
 
-from autosave.core import session as session_module
+from autosave.storage import session as session_module
 from autosave.core.config import AutosaveConfig
 from autosave.core.errors import RotationError, SchedulerError
 from autosave.core.layout import default_backup_dir
 from autosave.core.naming import DEFAULT_NAMING, NamingTemplate
-from autosave.core.rotation import PruneResult
+from autosave.storage.rotation import PruneResult, discard_backup
 from autosave.core.scheduler import Action, State
-from autosave.core.session import (
+from autosave.storage.session import (
     CLOSING,
     PROBE_FAILURE_LIMIT,
     AutosaveSession,
@@ -424,7 +424,26 @@ def test_incomplete_copies_are_deleted(database, clock, wall, fake_ops, monkeypa
 
 
 def test_removing_a_missing_copy_is_harmless(tmp_path):
-    session_module._remove_quietly(str(tmp_path / "already-gone.bndb"))
+    name = NamingTemplate(DEFAULT_NAMING).render_millis("sample.exe", ".bndb", 1_234_567_890_123)
+    discard_backup(str(tmp_path / name), str(tmp_path), "sample.exe.bndb")
+
+
+def test_only_a_backup_of_the_database_is_discarded(tmp_path):
+    """discard_backup deletes nothing but a backup name of that database in that folder."""
+    other = tmp_path / "notes.bndb"
+    other.write_bytes(b"x")
+    discard_backup(str(other), str(tmp_path), "sample.exe.bndb")
+    assert other.exists()
+    name = NamingTemplate(DEFAULT_NAMING).render_millis("sample.exe", ".bndb", 1_234_567_890_123)
+    (tmp_path / "elsewhere").mkdir()
+    outside = tmp_path / "elsewhere" / name
+    outside.write_bytes(b"x")
+    discard_backup(str(outside), str(tmp_path), "sample.exe.bndb")
+    assert outside.exists()
+    inside = tmp_path / name
+    inside.write_bytes(b"x")
+    discard_backup(str(inside), str(tmp_path), "sample.exe.bndb")
+    assert not inside.exists()
 
 
 def test_files_that_are_not_sqlite_are_copied_unchecked(database, clock, wall, fake_ops):

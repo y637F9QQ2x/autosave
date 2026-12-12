@@ -15,7 +15,7 @@ from autosave.core.report import (
     render_markdown,
     render_text,
 )
-from autosave.core.session import SessionStatus
+from autosave.core.status import SessionStatus
 
 BASE = SessionStatus(
     name="sample.exe.bndb",

@@ -75,6 +75,24 @@ def test_long_names_are_shortened(tmp_path):
         assert utf8_length(os.path.basename(folder)) <= MAX_COMPONENT_BYTES
 
 
+def test_long_names_that_differ_only_at_the_end_get_their_own_folders(tmp_path):
+    """Shortened alike, they would share a folder and prune each other's backups."""
+    first = tmp_path / ("漢" * 69 + "一.bndb")  # 70 CJK characters: 210 bytes in UTF-8
+    second = tmp_path / ("漢" * 69 + "二.bndb")
+    folders = [default_backup_dir(str(path)) for path in (first, second)]
+    assert folders[0] != folders[1]
+    for path, folder in zip((first, second), folders):
+        name = os.path.basename(folder)
+        assert os.path.dirname(folder) == str(tmp_path) and utf8_length(name) <= MAX_COMPONENT_BYTES
+        key = path_key(os.path.normcase(os.path.abspath(str(path))))
+        assert name.endswith(f"-{key}{BACKUP_DIR_SUFFIX}")
+        assert default_backup_dir(str(path)) == folder  # deterministic
+    # Names that fit keep exactly "<name>.backups", as before.
+    fits = tmp_path / ("x" * (MAX_COMPONENT_BYTES - len(BACKUP_DIR_SUFFIX)))
+    assert default_backup_dir(str(fits)) == str(tmp_path / (fits.name + BACKUP_DIR_SUFFIX))
+    assert default_backup_dir(str(tmp_path / "漢.bndb")) == str(tmp_path / ("漢.bndb" + BACKUP_DIR_SUFFIX))
+
+
 @pytest.mark.parametrize("bad", ["", "   ", "a\x00b", "x" * 40000])
 def test_bad_database_paths(bad):
     with pytest.raises(ValueError):
@@ -118,16 +136,16 @@ def test_paths_without_a_file_name(tmp_path):
 def test_new_database_path(tmp_path):
     binary = tmp_path / "sample.exe"
     binary.write_bytes(b"MZ")
-    assert new_database_path(str(binary)) == str(binary) + ".bndb"
+    assert new_database_path(str(binary), os.path.lexists) == str(binary) + ".bndb"
     (tmp_path / "sample.exe.bndb").write_bytes(b"existing")
-    assert new_database_path(str(binary)) is None  # never overwrite
-    assert new_database_path(str(tmp_path / "x.bndb")) is None  # already a database
-    assert new_database_path(str(tmp_path / "X.BNDB")) is None
+    assert new_database_path(str(binary), os.path.lexists) is None  # never overwrite
+    assert new_database_path(str(tmp_path / "x.bndb"), os.path.lexists) is None  # already a database
+    assert new_database_path(str(tmp_path / "X.BNDB"), os.path.lexists) is None
 
 
 @pytest.mark.parametrize("bad", [None, "", "  ", "a\x00b", 42, b"x", "x" * 40000])
 def test_new_database_path_rejects_unusable_input(bad):
-    assert new_database_path(bad) is None
+    assert new_database_path(bad, os.path.lexists) is None
 
 
 def test_new_database_path_with_custom_and_failing_checks():
@@ -140,10 +158,16 @@ def test_new_database_path_with_custom_and_failing_checks():
     assert new_database_path("/data/x", exists=broken) is None
 
 
+def test_new_database_path_needs_an_existence_check():
+    """The core never looks at the file system itself: the caller says what exists."""
+    with pytest.raises(TypeError):
+        new_database_path("/data/x")  # type: ignore[call-arg]
+
+
 def test_dangling_links_count_as_existing(tmp_path):
     binary = tmp_path / "sample.exe"
     try:
         os.symlink(str(tmp_path / "missing"), str(tmp_path / "sample.exe.bndb"))
     except (OSError, NotImplementedError):
         pytest.skip("symbolic links are not available")
-    assert new_database_path(str(binary)) is None
+    assert new_database_path(str(binary), os.path.lexists) is None

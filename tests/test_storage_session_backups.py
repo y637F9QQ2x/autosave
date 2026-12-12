@@ -10,14 +10,16 @@ import time
 
 import pytest
 
-from autosave.core import rotation
-from autosave.core import session as session_module
+from autosave.storage import rotation
+from autosave.storage import session as session_module
 from autosave.core.config import AutosaveConfig
 from autosave.core.errors import InsufficientSpace
+from autosave.storage import sqlite_backup
 from autosave.core.layout import PROJECT_BACKUP_SUFFIX, ProjectLocation, default_backup_dir
+from autosave.core.naming import DEFAULT_NAMING, NamingTemplate
 from autosave.core.retention import BackupInfo
 from autosave.core.scheduler import Action
-from autosave.core.session import (
+from autosave.storage.session import (
     AUTO,
     USER,
     AutosaveSession,
@@ -119,6 +121,7 @@ def test_the_baseline_survives_pruning_for_the_whole_session(database, clock, wa
 
 
 def test_no_baseline_when_a_newer_backup_exists(database, clock, wall, fake_ops):
+    wall.now = time.time()  # the files carry real times: keep the session's clock in step with them
     folder = default_backup_dir(str(database))
     existing = rotation.rotate_backup(str(database), folder, now=time.time())
     ops = fake_ops(str(database))
@@ -126,6 +129,22 @@ def test_no_baseline_when_a_newer_backup_exists(database, clock, wall, fake_ops)
     session.request_save()
     assert kinds(drive(session)[1]) == ["saved", "backed_up"]
     assert session.status.baseline == existing  # the existing backup is protected instead
+
+
+def test_a_backup_dated_a_year_ahead_does_not_suppress_the_baseline(database, clock, wall, fake_ops):
+    """It was made while the clock was wrong: it says nothing about the database's last change."""
+    wall.now = time.time()
+    folder = default_backup_dir(str(database))
+    future = rotation.rotate_backup(str(database), folder, now=wall.now + 365 * 86400)
+    session = make(fake_ops(str(database)), clock, wall)
+    session.request_save()
+    assert kinds(drive(session)[1]) == ["baseline", "saved", "backed_up"]
+    baseline = session.status.baseline
+    assert baseline != future and content(baseline) == b"as opened"
+    # Named at the current time, not after the future backup; nothing was pruned.
+    template = NamingTemplate(DEFAULT_NAMING)
+    assert template.match(os.path.basename(baseline), "sample.exe", ".bndb") == round(wall.now * 1000)
+    assert len(backups(database)) == 3 and os.path.isfile(future)
 
 
 def test_no_baseline_for_new_databases_or_when_turned_off(tmp_path, database, clock, wall, fake_ops):
@@ -366,10 +385,12 @@ def test_a_damaged_database_never_rotates_out_good_backups(database, clock, wall
 def test_thorough_checks_are_used_when_asked(database, clock, wall, fake_ops, monkeypatch):
     seen = []
     lives = []
+    cancels = []
 
-    def verify(source, copy, thorough, live):
+    def verify(source, copy, thorough, live, cancelled):
         seen.append(thorough)
         lives.append(live)
+        cancels.append(cancelled)
 
     monkeypatch.setattr(session_module, "verify_backup", verify)
     session = make(fake_ops(str(database)), clock, wall, baseline_backup=False, thorough_check=True)
@@ -377,6 +398,32 @@ def test_thorough_checks_are_used_when_asked(database, clock, wall, fake_ops, mo
     drive(session)
     assert seen == [True]
     assert lives == [session._live]  # the source is read the way the session reads its database
+    assert len(cancels) == 1 and cancels[0]() is False  # the check can see the Cancel button
+
+
+def test_cancelling_while_the_copy_is_checked(database, clock, wall, fake_ops, monkeypatch):
+    """Checking a large copy can take minutes: Cancel stops it, and the older backups stay."""
+    monkeypatch.setattr(sqlite_backup, "CANCEL_POLL_STEPS", 1)  # look at Cancel at once, even for a small database
+    ops = fake_ops(str(database))
+    session = make(ops, clock, wall, baseline_backup=False)
+    session.request_save()
+    drive(session)
+    (good,) = backups(database)
+
+    class CancelWhileChecking(Progress):
+        @property
+        def cancelled(self):
+            return any(text.startswith("Autosave: checking") for text in self.texts)
+
+    progress = CancelWhileChecking()
+    wall.advance(60)
+    session.request_save()
+    events = drive(session, progress)[1]
+    assert kinds(events) == ["saved", "backup_cancelled"]
+    assert progress.texts[-1] == "Autosave: checking the backup of sample.exe.bndb"
+    assert backups(database) == [good]
+    assert_no_temporary_files(database)
+    assert session.status.backup_state == "cancelled" and session.status.backup_failures == 0
 
 
 # -------------------------------------------------------- size and space
@@ -426,6 +473,73 @@ def test_the_reserve_is_at_least_the_database_size(database, clock, wall, fake_o
     session.request_save()
     drive(session)
     assert seen == [session_module.MIN_FREE_BYTES]
+
+
+@pytest.fixture
+def wal_database(tmp_path):
+    """A database in WAL mode whose write-ahead log is larger than the database file
+    (the writer stays open and never checkpoints, as Binary Ninja's may)."""
+    path = tmp_path / "sample.exe.bndb"
+    writer = sqlite3.connect(str(path))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE snapshot (data BLOB)")
+        writer.execute("INSERT INTO snapshot VALUES (?)", (b"as opened",))
+        writer.execute("INSERT INTO snapshot VALUES (?)", (b"w" * (1536 * 1024),))
+        writer.commit()
+        assert wal_of(path).stat().st_size > 1024 * 1024 > path.stat().st_size
+        yield path
+    finally:
+        writer.close()
+
+
+def wal_of(path):
+    return path.parent / (path.name + "-wal")
+
+
+def saved_only_in_the_log(fake_ops, path):
+    ops = fake_ops(str(path))
+    ops.save_results = [SaveResult.SAVED]  # Binary Ninja's save went to the log; the files stay as they are
+    return ops
+
+
+def test_the_size_limit_counts_the_write_ahead_log(wal_database, clock, wall, fake_ops):
+    ops = saved_only_in_the_log(fake_ops, wal_database)
+    session = make(ops, clock, wall, baseline_backup=False, max_backup_mib=1)  # file < 1 MiB < file + log
+    session.request_save()
+    events = drive(session)[1]
+    assert kinds(events) == ["saved", "too_large"]
+    assert session.status.backup_state == "too_large" and backups(wal_database) == []
+
+
+def test_the_free_space_reserve_counts_the_write_ahead_log(wal_database, clock, wall, fake_ops, monkeypatch):
+    size, log = wal_database.stat().st_size, wal_of(wal_database).stat().st_size
+    usage = type("Usage", (), {"free": size + session_module.MIN_FREE_BYTES + log // 2})
+    monkeypatch.setattr(rotation.shutil, "disk_usage", lambda path: usage)  # room for the file, not for its log
+    session = make(saved_only_in_the_log(fake_ops, wal_database), clock, wall, baseline_backup=False)
+    session.request_save()
+    events = drive(session)[1]
+    assert kinds(events) == ["saved", "no_space"]
+    assert session.status.backup_state == "no_space" and backups(wal_database) == []
+
+
+def test_a_change_only_to_the_write_ahead_log_still_gets_a_baseline(wal_database, clock, wall, fake_ops, database_file):
+    """A backup made after the database file's last change, but before its log's, is not
+    a backup of the database as it is now."""
+    wall.now = time.time()
+    os.utime(wal_database, (wall.now - 3600, wall.now - 3600))
+    os.utime(wal_of(wal_database), (wall.now - 60, wall.now - 60))
+    folder = default_backup_dir(str(wal_database))
+    os.makedirs(folder)
+    older = os.path.join(folder, NamingTemplate(DEFAULT_NAMING).render("sample.exe", ".bndb", wall.now - 1800))
+    with open(older, "wb") as handle:
+        handle.write(database_file(b"between the two changes"))
+    session = make(saved_only_in_the_log(fake_ops, wal_database), clock, wall)
+    session.request_save()
+    assert kinds(drive(session)[1]) == ["baseline", "saved", "backed_up"]
+    baseline = session.status.baseline
+    assert baseline != older and content(baseline).startswith(b"as opened")
 
 
 # ----------------------------------------------------- outcomes for the user

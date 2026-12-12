@@ -9,10 +9,10 @@ from collections import namedtuple
 
 import pytest
 
-from autosave.core import rotation
+from autosave.storage import rotation
 from autosave.core.errors import BackupCancelled, InsufficientSpace, RotationError, VerificationError
 from autosave.core.naming import TEMP_PREFIX
-from autosave.core.rotation import list_backups, remove_stale_temp_files, restore_copy, rotate_backup
+from autosave.storage.rotation import list_backups, remove_stale_temp_files, restore_copy, rotate_backup
 
 T0 = 1_234_567_890.123
 Usage = namedtuple("Usage", "total used free")
@@ -217,13 +217,19 @@ def test_temporary_side_files_are_cleaned_up(tmp_path):
         [TEMP_PREFIX + "abc.tmp-journal", TEMP_PREFIX + "abc.tmp-wal", TEMP_PREFIX + "abc.tmp-shm"])
     assert sorted(os.listdir(folder)) == sorted([TEMP_PREFIX + ".tmp-journal", TEMP_PREFIX + "abc.tmp-other",
                                                  "sample.bndb-journal"])
-    leftover = folder / "x.tmp"
+    leftover = folder / (TEMP_PREFIX + "x.tmp")
     leftover.write_bytes(b"x")
-    side = folder / "x.tmp-journal"
+    side = folder / (TEMP_PREFIX + "x.tmp-journal")
     side.write_bytes(b"x")
     rotation._silent_remove(str(leftover))
     assert not leftover.exists() and not side.exists()
     rotation._silent_remove(None)
+    # Only names Autosave gives its temporary copies are ever deleted.
+    foreign = folder / "x.tmp"
+    foreign.write_bytes(b"x")
+    (folder / "x.tmp-journal").write_bytes(b"x")
+    rotation._silent_remove(str(foreign))
+    assert foreign.exists() and (folder / "x.tmp-journal").exists()
 
 
 # ----------------------------------------------------------------- restoring

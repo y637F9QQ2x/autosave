@@ -9,12 +9,12 @@ import time
 
 import pytest
 
-from autosave.core import live_file, sqlite_backup
+from autosave.storage import live_file, sqlite_backup
 from autosave.core.config import AutosaveConfig
 from autosave.core.layout import default_backup_dir
 from autosave.core.scheduler import Action
-from autosave.core.service import AutosaveService
-from autosave.core.session import PROBE_FAILURE_LIMIT, AutosaveSession
+from autosave.storage.service import AutosaveService
+from autosave.storage.session import PROBE_FAILURE_LIMIT, AutosaveSession
 
 
 @pytest.fixture
@@ -140,12 +140,12 @@ def test_stopping_during_a_backup_closes_the_descriptor_afterwards(database, clo
     session = make(ops, clock, wall)
     seen = []
 
-    def verify(source, copy, thorough, live):
+    def verify(source, copy, thorough, live, cancelled):
         session.stop()  # the user disables autosave while the copy is checked
         seen.append(live.kept)
         return None
 
-    monkeypatch.setattr("autosave.core.session.verify_backup", verify)
+    monkeypatch.setattr("autosave.storage.session.verify_backup", verify)
     session.request_save()
     drive(session)
     assert seen == [1] and session._live.kept == 0

@@ -10,6 +10,6 @@ source = ["autosave"]
 branch = true
 
 [tool.coverage.report]
-include = ["autosave/core/*"]
+include = ["autosave/core/*", "autosave/storage/*"]
 fail_under = 90
 show_missing = true

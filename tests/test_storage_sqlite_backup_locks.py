@@ -5,15 +5,14 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import threading
 import time
 
 import pytest
 
-from autosave.core import sqlite_backup
+from autosave.storage import sqlite_backup
 from autosave.core.errors import BackupCancelled, RotationError
-from autosave.core.live_file import LiveFiles
-from autosave.core.sqlite_backup import (
+from autosave.storage.live_file import LiveFiles
+from autosave.storage.sqlite_backup import (
     SnapshotLocked,
     SnapshotUnavailable,
     check_database,
@@ -102,15 +101,24 @@ def test_a_lock_released_in_time_lets_the_copy_finish(tmp_path, monkeypatch):
     holder = sqlite3.connect(str(database), isolation_level=None, check_same_thread=False)
     holder.execute("BEGIN EXCLUSIVE")
     holder.execute("INSERT INTO t VALUES ('written while locked')")
-    release = threading.Timer(0.8, lambda: holder.execute("COMMIT"))
-    release.start()
     target = empty_target(tmp_path)
     seen = []
+    released = []
+
+    def progress(done, total):
+        # The lock is held until the copy has reported a blocked step, so the first
+        # step always waits (no race with a timer on a loaded machine).
+        seen.append(total)
+        if total == 0 and not released:
+            holder.execute("COMMIT")
+            released.append(True)
+        return True
+
     try:
-        snapshot(str(database), str(target), progress=lambda done, total: seen.append(total) or True, lock_timeout=20)
+        snapshot(str(database), str(target), progress=progress, lock_timeout=20)
     finally:
-        release.join()
         holder.close()
+    assert released
     assert rows_of(target) == ["kept", "written while locked"]
     assert seen[0] == 0 and seen[-1] > 0  # it waited (total unknown), then copied
 

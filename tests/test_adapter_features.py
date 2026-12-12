@@ -11,7 +11,7 @@ import pytest
 
 from autosave import bn_adapter as adapter
 from autosave.core.layout import ProjectLocation
-from autosave.core.session import SaveResult
+from autosave.storage.session import SaveResult
 
 
 def allow():

@@ -14,11 +14,11 @@ from autosave.core.sqlite_header import (
     HEADER_SIZE,
     MAGIC,
     SqliteHeader,
-    inspect_database_file,
     is_sqlite,
     parse_header,
-    verify_copy,
+    size_problem,
 )
+from autosave.storage.header_check import inspect_database_file, verify_copy
 
 
 def make_database(path, *, page_size=4096, wal=False, user_version=0, application_id=0, rows=40):
@@ -196,6 +196,23 @@ def test_inspecting_files(tmp_path):
     text.write_text("not a database")
     with pytest.raises(ParseError):
         inspect_database_file(str(text))
+
+
+def test_size_problems_are_judged_without_the_file():
+    header = parse_header(VALID)
+    assert header.page_count_valid
+    expected = header.expected_size
+    assert size_problem(header, expected) is None
+    assert size_problem(header, expected + header.page_size) is None  # longer is fine: SQLite ignores the rest
+    assert "header describes" in size_problem(header, expected - header.page_size)
+    assert "whole number" in size_problem(header, expected + 1)
+    stale = dataclasses.replace(header, version_valid_for=header.change_counter + 1)  # page count not trusted
+    assert size_problem(stale, header.page_size) is None
+    for bad in (-1, 1.5, True, None):
+        with pytest.raises(ValueError):
+            size_problem(header, bad)
+    with pytest.raises(TypeError):
+        size_problem(VALID, expected)
 
 
 def test_verify_copy(tmp_path):

@@ -14,13 +14,14 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.config import AutosaveConfig, config_field
+from .core.errors import BackupCancelled
 from .core.layout import new_database_path
 from .core.naming import split_name
 from .core.report import format_age, format_duration, format_local_time, format_size, render_markdown, render_text
 from .core.retention import BackupInfo
-from .core.rotation import list_backups, restore_copy
-from .core.service import AutosaveService
-from .core.session import AUTO, CLOSING, USER, BackupLocation, backup_location, describe_error, reason_notice
+from .storage.rotation import list_backups, restore_copy
+from .storage.service import AutosaveService
+from .storage.session import AUTO, CLOSING, USER, BackupLocation, backup_location, describe_error, reason_notice
 
 __all__ = ["register"]
 
@@ -49,8 +50,19 @@ def _boolean(attribute: str, title: str, description: str) -> dict[str, Any]:
     return {"title": title, "type": "boolean", "default": getattr(AutosaveConfig(), attribute), "description": description}
 
 
-# Every setting can also be set per project or per file (Binary Ninja's project and
-# resource scopes); Autosave reads them for each file it saves.
+USER_ONLY_SCOPES = ("SettingsProjectScope", "SettingsResourceScope")
+
+
+def _user_only(properties: dict[str, Any]) -> dict[str, Any]:
+    """``properties`` of a setting that can only be set in the user's settings."""
+    return {**properties, "ignore": list(USER_ONLY_SCOPES)}
+
+
+# The backup folder, naming and retention settings (USER_SCOPE_KEYS) come from the
+# user's settings only, so a database or project from someone else cannot redirect
+# or enlarge the backups.  Only the other settings can also be set per project or
+# per file (Binary Ninja's project and resource scopes); Autosave reads them for
+# each file it saves.
 SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
     (
         "autosave.enabled",
@@ -119,61 +131,73 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
     ),
     (
         "autosave.backupDirectory",
-        {
-            "title": "Backup Folder",
-            "type": "string",
-            "default": "",
-            "description": "Empty: a folder named <database>.backups next to each database (for files in a "
-            "project: <project folder>.autosave-backups next to the project). Otherwise each database gets its "
-            "own subfolder in this folder. A relative path is relative to the database's folder.",
-            "uiSelectionAction": "directory",
-        },
+        _user_only(
+            {
+                "title": "Backup Folder",
+                "type": "string",
+                "default": "",
+                "description": "Empty: a folder named <database>.backups next to each database (for files in a "
+                "project: <project folder>.autosave-backups next to the project). Otherwise each database gets "
+                "its own subfolder in this folder. A relative path is relative to the database's folder.",
+                "uiSelectionAction": "directory",
+            }
+        ),
     ),
     (
         "autosave.backupNaming",
-        {
-            "title": "Backup File Name",
-            "type": "string",
-            "default": AutosaveConfig().naming,
-            "description": "Template for backup file names. {stem} is the database name without its "
-            "extension (required), {timestamp} the UTC time of the backup (required), {ext} the "
-            "extension. {{ and }} are literal braces.",
-        },
+        _user_only(
+            {
+                "title": "Backup File Name",
+                "type": "string",
+                "default": AutosaveConfig().naming,
+                "description": "Template for backup file names. {stem} is the database name without its "
+                "extension (required), {timestamp} the UTC time of the backup (required), {ext} the "
+                "extension. {{ and }} are literal braces.",
+            }
+        ),
     ),
     (
         "autosave.maxBackups",
-        _number(
-            "max_backups",
-            "Recent Backups to Keep",
-            "The newest backups of each database are always kept (within the size limit). Older ones are "
-            "deleted unless the hourly or daily backups keep them.",
+        _user_only(
+            _number(
+                "max_backups",
+                "Recent Backups to Keep",
+                "The newest backups of each database are always kept (within the size limit). Older ones are "
+                "deleted unless the hourly or daily backups keep them.",
+            )
         ),
     ),
     (
         "autosave.keepHourly",
-        _number(
-            "keep_hourly",
-            "Hourly Backups (Hours)",
-            "Also keep the newest backup of each hour for this many hours, counted back from the newest "
-            "backup. 0 keeps no hourly backups.",
+        _user_only(
+            _number(
+                "keep_hourly",
+                "Hourly Backups (Hours)",
+                "Also keep the newest backup of each hour for this many hours, counted back from the newest "
+                "backup. 0 keeps no hourly backups.",
+            )
         ),
     ),
     (
         "autosave.keepDaily",
-        _number(
-            "keep_daily",
-            "Daily Backups (Days)",
-            "Also keep the newest backup of each day (local time) for this many days, counted back from the "
-            "newest backup. 0 keeps no daily backups.",
+        _user_only(
+            _number(
+                "keep_daily",
+                "Daily Backups (Days)",
+                "Also keep the newest backup of each day (local time) for this many days, counted back from the "
+                "newest backup. 0 keeps no daily backups.",
+            )
         ),
     ),
     (
         "autosave.maxBackupSizeMiB",
-        _number(
-            "max_backup_mib",
-            "Backup Size Limit (MiB)",
-            "Total size of the kept backups of each database. The oldest backups are deleted first, "
-            "and no backup is made of a database larger than the limit. 0 means no limit.",
+        _user_only(
+            _number(
+                "max_backup_mib",
+                "Backup Size Limit (MiB)",
+                "Total size of the kept backups of each database. The oldest backups are deleted first, "
+                "and no backup is made of a database larger than the limit. 0 means no limit.",
+            )
         ),
     ),
     (
@@ -275,7 +299,7 @@ def _save_problem(view: Any, config: AutosaveConfig) -> str | None:
         return reason_notice("no_database", name)[2]
     if not status.can_create_database or not status.original_path:
         return reason_notice("cannot_create", name)[2]
-    if new_database_path(status.original_path) is None:
+    if new_database_path(status.original_path, os.path.lexists) is None:
         return reason_notice("database_exists", name, status.original_path + ".bndb")[2]
     return None
 
@@ -390,10 +414,27 @@ def _restore_name(location: BackupLocation, backup: BackupInfo, in_project: bool
 
 
 def _same_file(first: str, second: str) -> bool:
+    """Whether two paths name one file (or folder): the same path, a link or hard
+    link to it, or a spelling the file system treats as the same (such as other
+    letter case on a case-insensitive file system)."""
     try:
+        if os.path.lexists(first) and os.path.lexists(second):
+            try:
+                return os.path.samefile(first, second)
+            except OSError:
+                pass
         return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
     except (OSError, ValueError):
         return first == second
+
+
+def _in_folder(path: str, folder: str) -> bool:
+    """Whether ``path`` lies directly inside ``folder``."""
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+    except (OSError, ValueError):
+        return False
+    return _same_file(parent, folder)
 
 
 def _backup_choices(backups: list[BackupInfo], now: float, baseline: str | None) -> list[str]:
@@ -437,7 +478,14 @@ def restore_backup(bv: Any) -> None:
     target = str(target)
     if not target.lower().endswith(".bndb"):
         target += ".bndb"
-    if _same_file(target, location.database_path) or _same_file(target, chosen.path):
+    # Never replace a database that is open (this one, or another file Autosave
+    # handles: on Linux and macOS Binary Ninja would go on writing the replaced
+    # file, and that work would be lost) or a backup, and never write into the
+    # backup folder, where the copy would be taken for a backup and pruned.
+    protected = [location.database_path, chosen.path]
+    if _SERVICE is not None:
+        protected += [other.database_path for other in _SERVICE.statuses() if other.database_path]
+    if any(_same_file(target, path) for path in protected) or _in_folder(target, location.directory):
         adapter.show_message(
             "warn",
             "The restored copy needs a new file name: Autosave never replaces the open database or the "
@@ -445,21 +493,58 @@ def restore_backup(bv: Any) -> None:
         )
         return
     outcome: dict[str, Any] = {}
-
-    def copy() -> None:
-        try:
-            restore_copy(chosen.path, target)
-        except Exception as exc:
-            outcome["error"] = describe_error(exc)
+    job = _RestoreJob(chosen.path, target, name, outcome)
 
     def finished() -> None:
-        bn.execute_on_main_thread(lambda: _after_restore(name, chosen, target, outcome.get("error")))
+        bn.execute_on_main_thread(
+            lambda: _after_restore(name, chosen, target, outcome.get("error"), bool(outcome.get("cancelled")))
+        )
 
-    adapter.start_in_background(copy, f"Autosave: restoring a backup of {name}", finished)
+    adapter.start_in_background(job, f"Autosave: restoring a backup of {name}", finished)
 
 
-def _after_restore(name: str, backup: BackupInfo, target: str, error: str | None) -> None:
+class _RestoreJob:
+    """Copies a backup to its new file in a background task, with progress and Cancel."""
+
+    cancellable = True
+
+    def __init__(self, source: str, target: str, name: str, outcome: dict[str, Any]) -> None:
+        self._source = source
+        self._target = target
+        self._name = name
+        self._outcome = outcome
+        self._progress: Any = None
+
+    def bind(self, progress: Any) -> None:
+        """Called by the background task with its progress text and Cancel button."""
+        self._progress = progress
+
+    def _report(self, done: int, total: int) -> bool:
+        progress = self._progress
+        if progress is None:
+            return True
+        if total > 0:
+            percent = max(0, min(100, done * 100 // total))
+            try:
+                progress.report(f"Autosave: restoring a backup of {self._name} ({percent}%)")
+            except Exception:  # the status bar must never break the copy
+                pass
+        return not progress.cancelled
+
+    def __call__(self) -> None:
+        try:
+            restore_copy(self._source, self._target, progress=self._report)
+        except BackupCancelled:
+            self._outcome["cancelled"] = True  # restore_copy removed its temporary file
+        except Exception as exc:
+            self._outcome["error"] = describe_error(exc)
+
+
+def _after_restore(name: str, backup: BackupInfo, target: str, error: str | None, cancelled: bool = False) -> None:
     try:
+        if cancelled:
+            adapter.show_message("info", f"The restore of {name} was cancelled; nothing was written.")
+            return
         if error is not None:
             adapter.show_message("error", f"Autosave could not restore the backup of {name}: {error}.")
             return

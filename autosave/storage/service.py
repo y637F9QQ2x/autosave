@@ -23,8 +23,8 @@ import time
 from collections.abc import Hashable
 from typing import Callable
 
-from .config import AutosaveConfig
-from .scheduler import Action
+from ..core.config import AutosaveConfig
+from ..core.scheduler import Action
 from .session import (
     AUTO,
     CLOSING,

@@ -7,9 +7,9 @@ import sqlite3
 
 import pytest
 
-from autosave.core import sqlite_backup
+from autosave.storage import sqlite_backup
 from autosave.core.errors import BackupCancelled, RotationError
-from autosave.core.sqlite_backup import (
+from autosave.storage.sqlite_backup import (
     SnapshotUnavailable,
     check_database,
     has_sqlite_magic,
@@ -61,7 +61,7 @@ def test_uri_shapes(monkeypatch):
     assert sqlite_uri("C:\\work\\x.bndb") == "file:///C:/work/x.bndb?mode=ro"
     assert sqlite_uri("\\\\server\\share\\x.bndb") == "file:////server/share/x.bndb?mode=ro"
     monkeypatch.setattr(sqlite_backup.os, "sep", "/")
-    assert sqlite_uri("/home/me/x\\y.bndb") == "file:///home/me/x\\y.bndb?mode=ro"  # a POSIX backslash stays
+    assert sqlite_uri("/data/work/x\\y.bndb") == "file:///data/work/x\\y.bndb?mode=ro"  # a POSIX backslash stays
 
 
 @pytest.mark.parametrize("bad", ["", "a\x00b", None, 5])
@@ -222,6 +222,39 @@ def test_check_database(tmp_path):
     not_a_database.write_bytes(b"SQLite format 3\x00" + b"\x00" * 200)
     assert check_database(str(not_a_database)).startswith("SQLite cannot read it")
     assert check_database("a\x00b").startswith("SQLite cannot open it")
+
+
+def test_a_long_check_can_be_cancelled(tmp_path):
+    """Checking a large copy can take minutes; Cancel stops it without calling the copy damaged."""
+    large = tmp_path / "large.bndb"
+    make_database(large, rows=[str(index) for index in range(200_000)]).close()  # far over CANCEL_POLL_STEPS
+    for thorough in (False, True):
+        with pytest.raises(BackupCancelled):
+            check_database(str(large), thorough=thorough, cancelled=lambda: True)
+        assert check_database(str(large), thorough=thorough, cancelled=lambda: False) is None
+    copy = tmp_path / "copy.bndb"
+    copy.write_bytes(large.read_bytes())
+    with pytest.raises(BackupCancelled):
+        verify_backup(str(large), str(copy), cancelled=lambda: True)
+
+    def broken():
+        raise RuntimeError("the Cancel button is gone")
+
+    assert check_database(str(large), cancelled=broken) is None  # a broken button does not fail the check
+
+
+def test_cancel_does_not_hide_damage(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite_backup, "CANCEL_POLL_STEPS", 1)
+    good = tmp_path / "good.bndb"
+    make_database(good, rows=["y" * 2000 for _ in range(10)]).close()
+    bad = tmp_path / "bad.bndb"
+    bad.write_bytes(good.read_bytes())
+    damage(bad)
+    assert check_database(str(good), cancelled=lambda: False) is None
+    problem = check_database(str(bad), cancelled=lambda: False)
+    assert problem is not None and problem.startswith(("SQLite found damage", "SQLite cannot read it"))
+    with pytest.raises(BackupCancelled):
+        check_database(str(good), cancelled=lambda: True)
 
 
 def test_schemas_this_sqlite_cannot_interpret_are_not_damage(tmp_path, monkeypatch):

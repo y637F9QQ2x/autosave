@@ -27,7 +27,7 @@ import binaryninja  # noqa: E402  (the fake, by construction)
 import pytest  # noqa: E402
 from PySide6 import QtWidgets  # noqa: E402  (the fake as well)
 
-from autosave.core.session import SaveResult, ViewStatus  # noqa: E402
+from autosave.storage.session import SaveResult, ViewStatus  # noqa: E402
 
 assert getattr(binaryninja, "FAKE", False), "the real binaryninja module was imported"
 assert os.path.abspath(QtWidgets.__file__).startswith(FAKE_DIR), "the real PySide6 was imported"
@@ -144,7 +144,7 @@ def _per_handle_locks(monkeypatch):
     """Run every test with the Windows way of reading live databases, whatever the
     platform, so results do not depend on it; the POSIX way (file locks that belong
     to the process) is tested explicitly with ``process_locks=True``."""
-    from autosave.core import live_file
+    from autosave.storage import live_file
 
     monkeypatch.setattr(live_file, "PROCESS_WIDE_LOCKS", False)
 
@@ -226,7 +226,7 @@ def load_plugin():
         spec.loader.exec_module(module)
         loaded.append(name)
         plugin = importlib.import_module(f"{name}.plugin")
-        importlib.import_module(f"{name}.core.live_file").PROCESS_WIDE_LOCKS = False  # as _per_handle_locks
+        importlib.import_module(f"{name}.storage.live_file").PROCESS_WIDE_LOCKS = False  # as _per_handle_locks
         if register:
             assert plugin.register(threaded=threaded) is True
         return plugin

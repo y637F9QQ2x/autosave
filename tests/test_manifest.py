@@ -31,6 +31,18 @@ VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 ALLOWED_TYPES = {"core", "ui", "architecture", "binaryview", "helper", "sync"}
 FORBIDDEN_NAME_WORDS = ("binary ninja", "binja", "plugin", "extension")
 PLATFORMS = ["Darwin", "Linux", "Windows"]
+INSTALL_TEXT = "Install via the Extension Manager (Plugins > Manage Extensions)."
+# Split so that this file does not contain the phrases itself.
+ATTRIBUTION_PHRASES = ("clau" + "de", "anthro" + "pic", "generated " + "with", "ai-" + "generated")
+COMMANDS = (
+    "Enable for This File", "Disable for This File", "Save and Back Up Now", "Show Status", "Pause All Files",
+    "Resume All Files", "Open Backup Folder", "Restore a Backup...",
+)
+# Claims the README and the Extension Manager text must not make about this plugin.
+SUPERIORITY_WORDS = re.compile(
+    r"(?i)\b(?:first|only|best)\s+(?:plugin|tool|extension|solution|implementation)\b"
+    r"|\bthe best\b|\bbetter than\b|\bsuperior\b|\bunlike\b"
+)
 
 
 @pytest.fixture(scope="module")
@@ -59,7 +71,7 @@ def test_metadata_version(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.0" == __version__
+    assert version == "1.0.1" == __version__
 
 
 def test_types(manifest):
@@ -78,6 +90,7 @@ def test_platforms_and_install_instructions(manifest):
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
     assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    assert all(text == INSTALL_TEXT for text in instructions.values())
 
 
 def test_name(manifest):
@@ -93,7 +106,21 @@ def test_descriptions(manifest):
     description = manifest["description"]
     assert 0 < len(description) <= 50 and "\n" not in description
     assert description == "Periodic database autosave with rolling backups"
-    assert manifest["longdescription"] == ""  # the Extension Manager then shows README.md
+
+
+def test_longdescription_is_what_the_extension_manager_shows(manifest):
+    """100+ characters are shown instead of README.md, whose relative links would not work there."""
+    long = manifest["longdescription"]
+    assert 100 <= len(long) < 4000
+    lines = long.split("\n")
+    assert "## Features" in lines and "## Usage" in lines
+    assert "Plugins > Autosave" in long and "Settings > Autosave" in long
+    for command in COMMANDS:
+        assert command in long, command
+    assert re.findall(r"\]\((?!https://)[^)]*\)", long) == []  # no relative links
+    assert "not affiliated with or endorsed by Vector 35" in long
+    assert SUPERIORITY_WORDS.findall(long) == []
+    assert "Kazuma Matsumoto" not in long
 
 
 def test_license_matches_license_file(manifest):
@@ -104,6 +131,14 @@ def test_license_matches_license_file(manifest):
     assert license_info["text"] == on_disk
     assert on_disk.startswith("MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted")
     assert on_disk.rstrip("\n").endswith("OTHER DEALINGS IN THE\nSOFTWARE.")
+
+
+def test_license_file_bytes_match_the_manifest(manifest):
+    """Byte for byte: a LICENSE checked out with CRLF line ends must fail here, not on review."""
+    with open(os.path.join(ROOT, "LICENSE"), "rb") as handle:
+        raw = handle.read()
+    assert b"\r" not in raw
+    assert raw == manifest["license"]["text"].encode("utf-8")
 
 
 def test_author_and_minimum_version(manifest):
@@ -126,7 +161,7 @@ def test_repository_layout():
     for name in ("plugin.json", "LICENSE", "README.md", "__init__.py", ".gitignore", "pyproject.toml"):
         assert os.path.isfile(os.path.join(ROOT, name)), name
     for name in ("__init__.py", "plugin.py", "bn_adapter.py", "core/__init__.py", "core/scheduler.py",
-                 "core/retention.py", "core/rotation.py"):
+                 "core/retention.py", "storage/__init__.py", "storage/deletion.py", "storage/rotation.py"):
         assert os.path.isfile(os.path.join(ROOT, "autosave", name)), name
     assert os.path.isfile(os.path.join(ROOT, "tests", "fake_binaryninja", "binaryninja", "__init__.py"))
 
@@ -145,6 +180,65 @@ def test_readme_mentions_every_command_and_setting():
 
     for item in SETTING_FIELDS:
         assert f"autosave.{item.key}" in readme, item.key
+    from autosave.plugin import SETTINGS
+
+    flat = " ".join(readme.split())
+    for key, properties in SETTINGS:
+        assert properties["title"] in flat, key  # log messages and Show Status use the titles
+    assert "## Installation" in readme.split("\n")
+
+
+def test_readme_says_which_settings_come_from_the_user_settings_only():
+    from autosave.core.config import USER_SCOPE_KEYS
+
+    readme = " ".join(_read("README.md").split())
+    assert "Every setting can also be set" not in readme
+    assert "are taken from your user settings only" in readme
+    for key in USER_SCOPE_KEYS:
+        assert f"`autosave.{key}`" in readme, key
+
+
+def test_readme_has_no_ai_attribution():
+    readme = _read("README.md").lower()
+    assert [phrase for phrase in ATTRIBUTION_PHRASES if phrase in readme] == []
+
+
+def test_readme_credits_prior_art_humbly():
+    readme = _read("README.md")
+    assert "## Prior art" in readme.split("\n")
+    section = readme.split("## Prior art", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(section.split())
+    for credited in ("Binary Ninja", "Vector 35", "binaryninja-api#2388", "Binja Snapshot Manager", "d0minik",
+                     "AGPL-3.0", "IDA Pro", "Hex-Rays", "SQLite", "D. Richard Hipp", "public domain", "binjahub",
+                     "matteyeux", "WTFPL", "MIT"):
+        assert credited in flat, credited
+    assert "No code from these projects is used; this implementation follows the public" in flat
+    assert "not affiliated with or endorsed by" in flat
+    assert SUPERIORITY_WORDS.findall(readme) == []
+
+
+def test_readme_sections_and_license_line():
+    lines = _read("README.md").split("\n")
+    headings = [line for line in lines if line.startswith("## ")]
+    for heading in ("## Installation", "## Usage", "## Settings", "## Limitations", "## Prior art",
+                    "## Development", "## License"):
+        assert heading in headings, heading
+    assert headings.index("## Limitations") < headings.index("## Prior art") < headings.index("## Development")
+    assert headings[-1] == "## License"
+    readme = _read("README.md")
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+    assert "Kazuma Matsumoto" not in readme  # the copyright holder is named in LICENSE only
+
+
+def test_shipped_text_has_no_personal_paths():
+    # Built from pieces so that this file does not match itself.
+    patterns = re.compile(r"(?i)([a-z]:[\\/]" + r"users[\\/]|[a-z]:[\\/]" + r"tools[\\/]|/" + "home/|/" + "Users/)")
+    shipped = ["README.md", "plugin.json", "pyproject.toml", "__init__.py"]
+    for base in ("autosave", "tests"):
+        for directory, _, files in os.walk(os.path.join(ROOT, base)):
+            shipped += [os.path.relpath(os.path.join(directory, name), ROOT) for name in files if name.endswith(".py")]
+    for name in shipped:
+        assert patterns.findall(_read(name)) == [], name
 
 
 def test_gitignore_entries():
@@ -152,15 +246,28 @@ def test_gitignore_entries():
     assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= entries
 
 
+def test_gitattributes_forces_lf():
+    assert _read(".gitattributes").split("\n")[0] == "* text=auto eol=lf"
+
+
 def test_pytest_configuration():
     text = _read("pyproject.toml")
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text
+    assert "fail_under = 90" in text
+
+
+def test_ci_runs_the_full_matrix_and_release_uses_the_vector35_action():
+    ci = _read(os.path.join(".github", "workflows", "ci.yml"))
+    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+                   "coverage run", "coverage report"):
+        assert needle in ci, needle
+    assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))
 
 
 def test_readme_states_the_lock_limits_the_code_uses():
-    from autosave.core.sqlite_backup import LOCK_TIMEOUT, MAX_RESTARTS
+    from autosave.storage.sqlite_backup import LOCK_TIMEOUT, MAX_RESTARTS
 
     readme = " ".join(_read("README.md").split())
     assert f"waits about {LOCK_TIMEOUT:.0f} seconds at most" in readme

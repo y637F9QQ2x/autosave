@@ -7,6 +7,19 @@ user interface a few minutes after you change something, and keeps timestamped,
 verified backup copies of each database: every recent one, plus one per hour and
 one per day further back.
 
+## Installation
+
+Install it from the Extension Manager (**Plugins > Manage Extensions**), or clone
+(or copy) this repository into the Binary Ninja user plugins folder (**Plugins >
+Open Plugin Folder...**) and restart Binary Ninja:
+
+```
+git clone https://github.com/y637F9QQ2x/autosave
+```
+
+The folder name does not matter. It needs Binary Ninja build 10601 or later with
+Python 3 and no other packages.
+
 ## How it works
 
 ### Saving
@@ -42,7 +55,8 @@ one per day further back.
   Autosave first writes to a database after it was opened, it backs the database
   up as it was (`autosave.baselineBackup`, on by default), unless a backup made
   after the database's last change already exists. That copy is never deleted
-  while the file stays open, so a bad autosave can always be undone.
+  while the file stays open. If it cannot be made, a warning is logged and the
+  autosave still runs (as it does when you cancel that backup).
 * **Consistent copies.** Binary Ninja keeps its database (an SQLite file) open. A
   plain file copy could miss changes that SQLite still holds in its write-ahead
   log, or catch the file mid-transaction. On Windows, Autosave therefore copies
@@ -81,7 +95,8 @@ one per day further back.
 * **Disk space.** No copy is made when it would leave less free space on the
   drive than the database's size (at least 64 MiB), so a backup never takes the
   space Binary Ninja needs for its next save. A warning is logged and Show Status
-  says so.
+  says so. Here and for the size limit below, a database's size includes its
+  write-ahead log (`<database>-wal`), whose changes end up in the copy too.
 * **Which backups are kept.** For each database, Autosave keeps
   * the newest `autosave.maxBackups` backups (default: 10),
   * the newest backup of each of the last `autosave.keepHourly` hours (default: 24),
@@ -89,13 +104,21 @@ one per day further back.
     default: 7),
 
   all counted back from the newest backup, so the history of a database you have
-  not opened for a while is not thinned away. Everything else is deleted. With
-  the defaults, a database you work on all day keeps about the last 50 minutes in
-  full detail, the last day hour by hour and the last week day by day (at most 41
-  files). The total size of the kept backups is limited by
-  `autosave.maxBackupSizeMiB` (default: 2048 MiB); when the limit is reached the
-  oldest backups go first. A database that alone is larger than the limit is not
-  backed up at all (a warning is logged once, and Show Status says so).
+  not opened for a while is not thinned away. (A backup named more than an hour
+  after the current time, made while the system clock was ahead, does not count
+  as the newest one here.) Everything else is deleted. With the defaults, a
+  database you work on all day keeps about the last 50 minutes in full detail,
+  the last day hour by hour and the last week day by day (at most 41 files).
+  `autosave.maxBackupSizeMiB` (default: 2048 MiB) limits the total size of the
+  kept backups: when it is reached, the oldest backups go first. The newest
+  backup and the one from before the first autosave are always kept, even when
+  together they exceed the limit. A database that alone is larger than the limit
+  is not backed up at all (a warning is logged once, and Show Status says so).
+* **Only its own files are deleted.** Autosave deletes nothing but its own
+  backups (files whose names the backup name template produces for that
+  database) and its own temporary copies (`.autosave-*.tmp`, with the journal
+  files SQLite writes next to them), and only directly inside their folder;
+  links are never followed.
 
 ### Files without a database
 
@@ -130,7 +153,7 @@ Autosave saves without asking. Changes that were autosaved *before* you closed t
 file are in the database, even if you then answer "don't save". The backups hold
 the earlier states.
 
-## Commands
+## Usage
 
 All commands are in **Plugins > Autosave**:
 
@@ -148,27 +171,34 @@ All commands are in **Plugins > Autosave**:
 ## Settings
 
 All settings are in **Settings > Autosave**. Changes take effect within about ten
-seconds, also for files that are already open. Every setting can also be set for
-one project or one file (Binary Ninja's project and resource scopes), for example
-a longer save delay for one large database, or `autosave.enabled` off for a file
-that should never be autosaved.
+seconds, also for files that are already open.
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `autosave.enabled` | on | Autosave every file opened in the user interface. Turning it off also stops autosaving the open files it started; files enabled with **Enable for This File** keep autosaving. Turning it back on picks up open files as soon as you work in them. |
-| `autosave.intervalSeconds` | 300 | Seconds between the first unsaved change and the save (30 to 86400). |
-| `autosave.maxDeferSeconds` | 1800 | Longest postponement while analysis runs; 0 waits for idle analysis (0 to 86400). |
-| `autosave.createDatabase` | off | Create `<file>.bndb` for modified files that have no database (never overwrites). |
-| `autosave.trimSnapshots` | off | Trim older database snapshots when autosaving (smaller databases, no snapshot history). |
-| `autosave.backupsEnabled` | on | Back up the database after every autosave and every save made outside Autosave. |
-| `autosave.baselineBackup` | on | Back up a database as it was before Autosave first writes to it. |
-| `autosave.backupDirectory` | empty | Where backups go; see below. |
-| `autosave.backupNaming` | `{stem}.{timestamp}{ext}` | Backup file name template; see below. |
-| `autosave.maxBackups` | 10 | Newest backups always kept per database (1 to 1000). |
-| `autosave.keepHourly` | 24 | Hours for which the newest backup of each hour is also kept (0 to 720). |
-| `autosave.keepDaily` | 7 | Days for which the newest backup of each day is also kept (0 to 3650). |
-| `autosave.maxBackupSizeMiB` | 2048 | Total size of the kept backups per database in MiB; 0 means no limit. |
-| `autosave.thoroughCheck` | off | Check backups with SQLite's full `integrity_check` instead of `quick_check`. |
+The backup folder, naming and retention settings (`autosave.backupDirectory`,
+`autosave.backupNaming`, `autosave.maxBackups`, `autosave.keepHourly`,
+`autosave.keepDaily` and `autosave.maxBackupSizeMiB`) are taken from your user
+settings only, so a database or project from someone else cannot send your
+backups elsewhere (to a network share, say) or make them use more space. A
+folder you set yourself may be anywhere, a network folder included. The other
+settings can also be set for one project or one file (Binary Ninja's project and
+resource scopes), for example a longer save delay for one large database, or
+`autosave.enabled` off for a file that should never be autosaved.
+
+| Setting | Title | Default | Meaning |
+| --- | --- | --- | --- |
+| `autosave.enabled` | Start Automatically | on | Autosave every file opened in the user interface. Turning it off also stops autosaving the open files it started; files enabled with **Enable for This File** keep autosaving. Turning it back on picks up open files as soon as you work in them. |
+| `autosave.intervalSeconds` | Save Delay (Seconds) | 300 | Seconds between the first unsaved change and the save (30 to 86400). |
+| `autosave.maxDeferSeconds` | Longest Postponement During Analysis (Seconds) | 1800 | Longest postponement while analysis runs; 0 waits for idle analysis (0 to 86400). |
+| `autosave.createDatabase` | Create Missing Databases | off | Create `<file>.bndb` for modified files that have no database (never overwrites). |
+| `autosave.trimSnapshots` | Trim Snapshots When Saving | off | Trim older database snapshots when autosaving (smaller databases, no snapshot history). |
+| `autosave.backupsEnabled` | Keep Rolling Backups | on | Back up the database after every autosave and every save made outside Autosave. |
+| `autosave.baselineBackup` | Back Up Before the First Autosave | on | Back up a database as it was before Autosave first writes to it. |
+| `autosave.backupDirectory` | Backup Folder | empty | Where backups go; see below. User settings only. |
+| `autosave.backupNaming` | Backup File Name | `{stem}.{timestamp}{ext}` | Backup file name template; see below. User settings only. |
+| `autosave.maxBackups` | Recent Backups to Keep | 10 | Newest backups always kept per database (1 to 1000). User settings only. |
+| `autosave.keepHourly` | Hourly Backups (Hours) | 24 | Hours for which the newest backup of each hour is also kept (0 to 720). User settings only. |
+| `autosave.keepDaily` | Daily Backups (Days) | 7 | Days for which the newest backup of each day is also kept (0 to 3650). User settings only. |
+| `autosave.maxBackupSizeMiB` | Backup Size Limit (MiB) | 2048 | Total size of the kept backups per database in MiB; 0 means no limit. User settings only. |
+| `autosave.thoroughCheck` | Thorough Backup Check | off | Check backups with SQLite's full `integrity_check` instead of `quick_check`. |
 
 Out-of-range numbers are clamped and an unusable backup file name template falls
 back to the default; both are reported in the log.
@@ -176,7 +206,10 @@ back to the default; both are reported in the log.
 ### Backup folders
 
 * With `autosave.backupDirectory` empty, the backups of `C:\work\sample.exe.bndb`
-  go to `C:\work\sample.exe.bndb.backups\`.
+  go to `C:\work\sample.exe.bndb.backups\`. A database file name longer than 192
+  bytes (UTF-8) is shortened there and followed by the first 12 hex digits of the
+  SHA-256 of its full path, so two long names that only differ at the end never
+  share a folder.
 * With a folder set, every database gets its own subfolder there, named after the
   database plus the first 12 hex digits of the SHA-256 of its full path (for
   example `sample.exe.bndb-3f2a9c41d07e`). Databases with the same name in
@@ -199,23 +232,27 @@ The template has three placeholders:
 
 `{{` and `}}` stand for literal braces. Characters that are not allowed in file
 names on Windows (`< > : " / \ | ? *` and control characters) are rejected, as are
-templates that produce reserved names such as `CON`. The default produces names
-like `sample.exe.20261129T173045.123Z.bndb`. Names use UTC so they sort correctly
+templates that produce reserved names such as `CON`. A database whose name would
+start such a name (for example `aux.bndb` or `con.exe.bndb`) gets backups named
+`_aux.<time>.bndb` and `_con.exe.<time>.bndb`. The default produces names like
+`sample.exe.20261129T173045.123Z.bndb`. Names use UTC so they sort correctly
 everywhere; Show Status and **Restore a Backup...** show local times. A new backup
 is always named later than the existing ones, even if the system clock was turned
-back, so names stay unique and in order. Only files whose names match the current
-template are considered backups; after changing the template, backups with the old
-naming are no longer pruned.
+back (by up to an hour), so names stay unique and in order. Only files whose names
+match the current template are considered backups; after changing the template,
+backups with the old naming are no longer pruned.
 
 ## Restoring a backup
 
 Use **Plugins > Autosave > Restore a Backup...**: choose a backup from the list
 (newest first, with its local time, age and size), choose where to save the copy
 (by default `<name>.restored-<date>-<time>.bndb` next to the database), and open
-it. The copy is written atomically and compared with the backup; the open
-database and the backups are never changed. A backup is an ordinary database, so
-you can also open it directly with **File > Open** (open a copy if you plan to
-change it, so the backup stays as it was).
+it. The copy is written atomically and compared with the backup; the status bar
+shows its progress, and it can be cancelled there. The open database and the
+backups are never changed: a name that is an open database Autosave handles, a
+backup, or a file in the backup folder is refused. A backup is an ordinary
+database, so you can also open it directly with **File > Open** (open a copy if
+you plan to change it, so the backup stays as it was).
 
 ## Limitations
 
@@ -235,26 +272,76 @@ change it, so the backup stays as it was).
   closed or Autosave stops for it; if Binary Ninja happens to be writing the
   database at that moment, its locks on the file are released early.
 
+## Prior art
+
+Autosave is a small, independent helper that covers only part of what the tools
+below offer, and it owes them a great deal. With sincere thanks to:
+
+* **Binary Ninja** by [Vector 35](https://binary.ninja/) (commercial software; its
+  [Python API](https://github.com/Vector35/binaryninja-api) is MIT-licensed).
+  Autosave does no saving of its own: Binary Ninja's database snapshots
+  (`save_auto_snapshot`) do it. An autosave interval for databases has long been
+  requested of Binary Ninja itself
+  ([binaryninja-api#2388](https://github.com/Vector35/binaryninja-api/issues/2388),
+  opened by nshp); Autosave only tries to help in the meantime, and a built-in
+  feature would be its natural home.
+* **Binja Snapshot Manager** by d0minik
+  ([d0mnik/binja_snapshot_manager](https://github.com/d0mnik/binja_snapshot_manager),
+  AGPL-3.0), a Binary Ninja plugin that takes, restores and deletes snapshots of
+  a database's state from the user interface. It came before Autosave, and for
+  keeping and restoring states by hand it is the tool to reach for.
+* **IDA Pro** by [Hex-Rays](https://hex-rays.com/) (commercial software), whose
+  [database snapshots](https://docs.hex-rays.com/ida-actions/savebasesnap) have
+  long let analysts keep and restore earlier states of their work. Autosave's
+  restorable backups serve a similar purpose for Binary Ninja databases.
+* **SQLite** by D. Richard Hipp and the SQLite developers
+  ([public domain](https://www.sqlite.org/copyright.html)). The consistent copies
+  and the checks rely on SQLite and its documentation: the
+  [online backup API](https://www.sqlite.org/backup.html) (through Python's
+  standard `sqlite3` module), `PRAGMA quick_check` and `integrity_check`, the
+  [database file format](https://www.sqlite.org/fileformat2.html) and
+  [How To Corrupt An SQLite Database File](https://www.sqlite.org/howtocorrupt.html).
+* **binjahub** by [matteyeux](https://github.com/matteyeux/binjahub) (WTFPL), a
+  Binary Ninja plugin and HTTP API that keeps databases on a remote server.
+
+No code from these projects is used; this implementation follows the public
+Binary Ninja Python API and SQLite documentation. Autosave is not affiliated with
+or endorsed by Vector 35, d0minik, Hex-Rays, the SQLite developers or matteyeux.
+
 ## Development
 
 The plugin is split into a pure-Python core (`autosave/core`, standard library
-only: the scheduler state machine, retention policy, backup rotation, SQLite
-snapshot and integrity checks, naming templates, SQLite header check, settings
-validation and status report), the Binary Ninja adapter
-(`autosave/bn_adapter.py`) and the registration code (`autosave/plugin.py`).
+only and without any file access: the scheduler state machine, retention policy,
+naming templates, SQLite header parsing, settings validation and status report),
+the file-system layer (`autosave/storage`: the autosave sessions and their
+worker, backup rotation and restoring, SQLite snapshots and integrity checks),
+the Binary Ninja adapter (`autosave/bn_adapter.py`) and the registration code
+(`autosave/plugin.py`). Every file deletion goes through one audited function,
+`autosave/storage/deletion.py`, which deletes only Autosave's own temporary
+copies and backups after checking that each lies directly in its folder, is not
+a link and has one of Autosave's names; `tests/test_engineering_rules.py` checks
+that no other code deletes files.
 
-Run the tests with `python -m pytest tests/`. They run against a stand-in for the Binary
-Ninja API in `tests/fake_binaryninja`, so no Binary Ninja license is needed. When a
-Binary Ninja installation is found (or `BN_API_PATH` points to its `python`
-folder), `tests/test_api_conformance.py` checks the stand-in's signatures, enum
-values and user-interface names against the installed API. The SQLite code is
-tested against databases written by Python's `sqlite3` module, including
-write-ahead-log databases, damaged copies, databases another connection keeps
-locked, and the lock-free copy used on Linux and macOS (which runs on every
-platform in the tests). The core modules have seeded fuzz
-tests and more than 90% line and branch coverage. CI runs the suite on Linux,
-Windows and macOS with Python 3.10 through 3.13.
+Run the tests with `python -m pytest tests/` (CI runs `python -m coverage run -m
+pytest tests/` and `python -m coverage report`). They run against a stand-in for
+the Binary Ninja API in `tests/fake_binaryninja`, so no Binary Ninja license is
+needed. The SQLite code is tested against databases written by Python's `sqlite3`
+module, including write-ahead-log databases, damaged copies, databases another
+connection keeps locked, and the lock-free copy used on Linux and macOS (which
+runs on every platform in the tests). The core modules have seeded fuzz tests,
+and the core and storage modules together have more than 90% line and branch
+coverage. CI runs the suite on Linux, Windows and macOS with Python 3.10 through
+3.13.
+
+| Environment variable | Effect |
+| --- | --- |
+| `BN_API_PATH` | The `python` folder of a Binary Ninja installation. When it is set, or an installation is found in a usual place, `tests/test_api_conformance.py` checks the stand-in's signatures, enum values and user-interface names against the installed API; otherwise those tests are skipped. |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+No third-party code or data is bundled. The tests create every database they
+use, and the stand-ins for Binary Ninja in `tests/fake_binaryninja` were written
+for these tests; they reproduce only the names, signatures and enum values of the
+public Binary Ninja Python API (Vector 35, MIT license) that Autosave uses.
+
+MIT, see [LICENSE](LICENSE).

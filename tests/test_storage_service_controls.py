@@ -7,8 +7,8 @@ import pytest
 
 from autosave.core.config import AutosaveConfig
 from autosave.core.scheduler import Action
-from autosave.core.service import AutosaveService, Job
-from autosave.core.session import AUTO, NO_PROGRESS, USER
+from autosave.storage.service import AutosaveService, Job
+from autosave.storage.session import AUTO, NO_PROGRESS, USER
 
 
 @pytest.fixture
@@ -236,7 +236,7 @@ def test_statuses_with_the_backups_on_disk(database, clock, wall, fake_ops):
 
 
 def test_a_job_is_a_plain_callable_for_simple_runners(database, clock, wall, fake_ops):
-    from autosave.core.session import AutosaveSession
+    from autosave.storage.session import AutosaveSession
 
     session = AutosaveSession(fake_ops(str(database)), AutosaveConfig(baseline_backup=False), clock=clock, wall_clock=wall)
     session.request_save()

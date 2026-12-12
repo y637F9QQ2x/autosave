@@ -6,11 +6,12 @@ import os
 
 import pytest
 
-from autosave.core import live_file, rotation
+from autosave.storage import live_file, rotation
 from autosave.core.errors import NamingError, RotationError
+from autosave.core.layout import backup_file_name
 from autosave.core.naming import DEFAULT_NAMING, TEMP_PREFIX, TEMP_SUFFIX, NamingTemplate
 from autosave.core.retention import BackupInfo, RetentionPolicy
-from autosave.core.rotation import list_backups, prune_backups, remove_stale_temp_files, rotate_backup
+from autosave.storage.rotation import list_backups, prune_backups, remove_stale_temp_files, rotate_backup
 
 T0 = 1_234_567_890.123  # 2009-02-13T23:31:30.123Z
 
@@ -104,10 +105,24 @@ def test_bad_arguments(database, backup_dir):
 
 
 def test_template_problems_are_found_before_touching_the_disk(tmp_path):
-    source = tmp_path / "con"  # "con.<timestamp>" is a reserved device name on Windows
+    source = tmp_path / "sample"  # "aux.<...>" is a reserved device name on Windows
     with pytest.raises(NamingError):
-        rotate_backup(str(source), str(tmp_path / "out"), "{stem}.{timestamp}", now=T0)
+        rotate_backup(str(source), str(tmp_path / "out"), "aux.{stem}.{timestamp}", now=T0)
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("con.exe.bndb", "_con.exe.20090213T233130.123Z.bndb"),
+    ("aux.bndb", "_aux.20090213T233130.123Z.bndb"),
+    (backup_file_name("CON"), "_CON.20090213T233130.123Z.bndb"),  # a project file named CON
+    (TEMP_PREFIX + "x.bndb", "_" + TEMP_PREFIX + "x.20090213T233130.123Z.bndb"),
+])
+def test_databases_named_like_devices_are_backed_up(database, backup_dir, name, expected):
+    """Their backups would start with a reserved name, so the stem gets a "_" in front."""
+    path = rotate_backup(str(database), str(backup_dir), now=T0, name=name)
+    assert os.path.basename(path) == expected
+    assert [b.path for b in list_backups(str(backup_dir), name)] == [path]
+    assert prune_backups(str(backup_dir), name, DEFAULT_NAMING, RetentionPolicy(max_count=1)).kept[0].path == path
 
 
 def test_missing_or_unusual_sources(tmp_path, backup_dir):
@@ -271,13 +286,35 @@ def test_running_out_of_names(database, backup_dir, monkeypatch):
     assert leftovers(backup_dir) == []
 
 
-def test_names_past_year_9999(database, backup_dir):
+def _last_possible_name(backup_dir):
     backup_dir.mkdir()
     last = NamingTemplate(DEFAULT_NAMING).render_millis("sample.exe", ".bndb", rotation.MAX_MILLIS)
     (backup_dir / last).write_bytes(b"x")
-    with pytest.raises(RotationError, match="no free backup file name"):
-        rotate_backup(str(database), str(backup_dir), now=T0)
+
+
+def test_a_backup_named_in_year_9999_does_not_block_later_backups(database, backup_dir):
+    """A name far ahead of the clock (made while it was wrong) does not pin the next names."""
+    _last_possible_name(backup_dir)
+    path = rotate_backup(str(database), str(backup_dir), now=T0)
+    assert os.path.basename(path) == "sample.exe.20090213T233130.123Z.bndb"
     assert leftovers(backup_dir) == []
+
+
+def test_names_past_year_9999(database, backup_dir):
+    _last_possible_name(backup_dir)
+    with pytest.raises(RotationError, match="no free backup file name"):
+        rotate_backup(str(database), str(backup_dir), now=rotation.MAX_MILLIS / 1000)
+    assert leftovers(backup_dir) == []
+
+
+def test_a_newest_backup_slightly_ahead_still_orders_the_names(database, backup_dir):
+    """After a small step back of the clock (here 10 minutes) new names still sort last."""
+    ahead = rotate_backup(str(database), str(backup_dir), now=T0 + 600)
+    path = rotate_backup(str(database), str(backup_dir), now=T0)
+    template = NamingTemplate(DEFAULT_NAMING)
+    newest = template.match(os.path.basename(ahead), "sample.exe", ".bndb")
+    assert template.match(os.path.basename(path), "sample.exe", ".bndb") == newest + 1
+    assert [b.path for b in list_backups(str(backup_dir), str(database))] == [ahead, path]
 
 
 def test_unlistable_backup_folder_does_not_stop_a_backup(database, backup_dir, monkeypatch):
@@ -374,11 +411,31 @@ def test_listing_skips_entries_that_vanish(database, backup_dir, monkeypatch):
     assert list_backups(str(backup_dir), str(database)) == []
 
 
-def test_listing_is_capped(database, backup_dir, monkeypatch):
-    for step in range(5):
-        rotate_backup(str(database), str(backup_dir), now=T0 + step)
-    monkeypatch.setattr(rotation, "MAX_SCAN_ENTRIES", 2)
-    assert len(list_backups(str(backup_dir), str(database))) == 2
+def test_folders_over_the_scan_cap_are_not_used(database, backup_dir, monkeypatch):
+    """Listing only part of a huge folder would depend on the file system's order."""
+    created = [rotate_backup(str(database), str(backup_dir), now=T0 + step) for step in range(5)]
+    real_scandir = os.scandir
+
+    class Reversed:
+        def __init__(self, path):
+            self._iterator = real_scandir(path)
+
+        def __enter__(self):
+            return iter(list(self._iterator)[::-1])
+
+        def __exit__(self, *exc):
+            self._iterator.close()
+
+    for scandir in (real_scandir, Reversed):
+        monkeypatch.setattr(rotation.os, "scandir", scandir)
+        monkeypatch.setattr(rotation, "MAX_SCAN_ENTRIES", 2)
+        with pytest.raises(RotationError, match="not listed or pruned"):
+            list_backups(str(backup_dir), str(database))
+        with pytest.raises(RotationError, match="not listed or pruned"):
+            prune_backups(str(backup_dir), str(database), DEFAULT_NAMING, RetentionPolicy(max_count=1))
+        monkeypatch.setattr(rotation, "MAX_SCAN_ENTRIES", 5)  # at the cap: everything, sorted
+        assert [b.path for b in list_backups(str(backup_dir), str(database))] == created
+    assert all(os.path.isfile(path) for path in created)
 
 
 # ------------------------------------------------------------------ pruning
@@ -489,7 +546,40 @@ def test_stale_file_cleanup_edge_cases(tmp_path, monkeypatch):
         (tmp_path / f"{TEMP_PREFIX}{index}{TEMP_SUFFIX}").write_bytes(b"x")
         os.utime(tmp_path / f"{TEMP_PREFIX}{index}{TEMP_SUFFIX}", (0, 0))
     monkeypatch.setattr(rotation, "MAX_SCAN_ENTRIES", 1)
-    assert len(remove_stale_temp_files(str(tmp_path), 10_000.0)) <= 1
+    assert remove_stale_temp_files(str(tmp_path), 10_000.0) == []  # over the cap: nothing is deleted
+    assert stale.exists() and all((tmp_path / f"{TEMP_PREFIX}{index}{TEMP_SUFFIX}").exists() for index in range(3))
+    monkeypatch.setattr(rotation, "MAX_SCAN_ENTRIES", 4)  # at the cap: all of them, in sorted order
+    assert remove_stale_temp_files(str(tmp_path), 10_000.0) == sorted(
+        [str(stale)] + [str(tmp_path / f"{TEMP_PREFIX}{index}{TEMP_SUFFIX}") for index in range(3)]
+    )
+
+
+def test_database_footprint_counts_the_write_ahead_log(database):
+    size = database.stat().st_size
+    old = 1_700_000_000.0
+    os.utime(database, (old, old))
+    assert rotation.database_footprint(str(database)) == (size, old)  # no log: the database alone
+    wal = database.parent / (database.name + "-wal")
+    wal.write_bytes(b"\x00" * 5000)
+    os.utime(wal, (old + 60, old + 60))
+    assert rotation.database_footprint(str(database)) == (size + 5000, old + 60)
+    os.utime(wal, (old - 60, old - 60))
+    assert rotation.database_footprint(str(database))[1] == old  # the later of the two times
+    wal.unlink()
+    wal.mkdir()  # not a file: ignored
+    assert rotation.database_footprint(str(database)) == (size, old)
+    with pytest.raises(OSError):
+        rotation.database_footprint(str(database.parent / "missing.bndb"))
+
+
+def test_the_free_space_check_counts_the_write_ahead_log(database, backup_dir, monkeypatch):
+    size = database.stat().st_size
+    (database.parent / (database.name + "-wal")).write_bytes(b"\x00" * 50_000)
+    usage = type("Usage", (), {"free": size + 1000 + 25_000})
+    monkeypatch.setattr(rotation.shutil, "disk_usage", lambda path: usage)
+    with pytest.raises(rotation.InsufficientSpace):  # the database fits, the database with its log does not
+        rotate_backup(str(database), str(backup_dir), now=T0, min_free=1000)
+    assert leftovers(backup_dir) == []
 
 
 def test_backup_info_from_listing_is_validated(database, backup_dir):

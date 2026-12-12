@@ -4,6 +4,7 @@ settings, recovery commands, clearer feedback and the status report."""
 from __future__ import annotations
 
 import os
+import pathlib
 import sqlite3
 
 import pytest
@@ -453,6 +454,104 @@ def test_restored_copies_of_project_files_go_next_to_the_project(bn, ui, load_pl
     suggested = bn.interaction_calls[-1][1][2]
     assert os.path.dirname(suggested) == str(tmp_path)
     assert os.path.basename(suggested).startswith("malware.exe.restored-") and suggested.endswith(".bndb")
+
+
+REFUSED = "never replaces the open database"
+
+
+def _restore_to(bn, view, target):
+    """Run Restore a Backup..., choosing the newest backup and ``target`` as the new file."""
+    bn.queue_answers("get_choice_input", 0)
+    bn.queue_answers("get_save_filename_input", str(target))
+    run(bn, "Restore a Backup...", view)
+
+
+def _restore_tasks(bn):
+    return [task for task in bn.BackgroundTaskThread.started if task.progress_history[0].startswith("Autosave: restoring")]
+
+
+def _backed_up(bn, plugin, clock, wall, view):
+    service = controlled(plugin, clock, wall)
+    run(bn, "Save and Back Up Now", view)
+    service.run_once()
+    return service
+
+
+def test_restoring_onto_a_hard_link_of_the_open_database_is_refused(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+    plugin = load_plugin()
+    _backed_up(bn, plugin, clock, wall, db_view)
+    alias = tmp_path / "alias.bndb"
+    try:
+        os.link(db_view.file.filename, str(alias))
+    except (AttributeError, NotImplementedError, OSError):
+        pytest.skip("hard links are not available here")
+    before = alias.read_bytes()
+    _restore_to(bn, db_view, alias)
+    assert REFUSED in bn.message_boxes[-1]["text"]
+    assert alias.read_bytes() == before and _restore_tasks(bn) == []
+
+
+def test_restoring_onto_another_spelling_of_the_open_database_is_refused(
+    bn, ui, load_plugin, clock, wall, db_view, tmp_path, monkeypatch
+):
+    """On a case-insensitive file system (macOS) other letter case names the same file."""
+    plugin = load_plugin()
+    _backed_up(bn, plugin, clock, wall, db_view)
+    database = db_view.file.filename
+    cased = os.path.join(os.path.dirname(database), "SAMPLE.EXE.BNDB")
+    real_lexists, real_samefile = os.path.lexists, os.path.samefile
+    monkeypatch.setattr(os.path, "lexists", lambda path: path == cased or real_lexists(path))
+    monkeypatch.setattr(os.path, "samefile", lambda a, b: {a, b} == {cased, database} or real_samefile(a, b))
+    before = pathlib.Path(database).read_bytes()
+    _restore_to(bn, db_view, cased)
+    assert REFUSED in bn.message_boxes[-1]["text"]
+    assert pathlib.Path(database).read_bytes() == before and _restore_tasks(bn) == []
+
+
+def test_restoring_onto_another_open_database_is_refused(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+    plugin = load_plugin()
+    service = _backed_up(bn, plugin, clock, wall, db_view)
+    other = bn.open_database(str(tmp_path / "other.bndb"))
+    ui.simulate_open(other)
+    service.run_once()  # Autosave now handles the other database too
+    before = pathlib.Path(other.file.filename).read_bytes()
+    _restore_to(bn, db_view, other.file.filename)
+    assert REFUSED in bn.message_boxes[-1]["text"]
+    assert pathlib.Path(other.file.filename).read_bytes() == before and _restore_tasks(bn) == []
+
+
+def test_restoring_into_the_backup_folder_is_refused(bn, ui, load_plugin, clock, wall, db_view):
+    """A copy there would be taken for a backup and pruned."""
+    plugin = load_plugin()
+    _backed_up(bn, plugin, clock, wall, db_view)
+    folder = default_backup_dir(db_view.file.filename)
+    names = backups_of(db_view.file.filename)
+    _restore_to(bn, db_view, os.path.join(folder, "copy.bndb"))
+    assert REFUSED in bn.message_boxes[-1]["text"]
+    assert backups_of(db_view.file.filename) == names and _restore_tasks(bn) == []
+
+
+def test_restoring_shows_progress_and_can_be_cancelled(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+    plugin = load_plugin()
+    _backed_up(bn, plugin, clock, wall, db_view)
+    target = tmp_path / "restored.bndb"
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    _restore_to(bn, db_view, target)
+    (task,) = _restore_tasks(bn)
+    assert task.can_cancel and task.finished
+    assert task.progress_history[0] == "Autosave: restoring a backup of sample.exe.bndb"
+    assert "Autosave: restoring a backup of sample.exe.bndb (100%)" in task.progress_history
+    assert target.is_file()
+    # Cancel: nothing is written, no temporary file is left, and it is not reported as an error.
+    bn.BackgroundTaskThread.cancel_on_start = True
+    cancelled = tmp_path / "cancelled.bndb"
+    _restore_to(bn, db_view, cancelled)
+    assert len(_restore_tasks(bn)) == 2 and _restore_tasks(bn)[-1].cancelled
+    assert not cancelled.exists()
+    assert [name for name in os.listdir(tmp_path) if name.startswith(".autosave-")] == []
+    box = bn.message_boxes[-1]
+    assert box["text"] == "The restore of sample.exe.bndb was cancelled; nothing was written."
+    assert box["icon"] == bn.MessageBoxIcon.InformationIcon
 
 
 def test_restore_names_survive_odd_timestamps(load_plugin):

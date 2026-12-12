@@ -15,23 +15,22 @@ import pytest
 
 from autosave.core.config import SETTING_FIELDS, AutosaveConfig, coerce_config
 from autosave.core.errors import NamingError, ParseError, SchedulerError
-from autosave.core.session import ViewStatus
+from autosave.storage.session import ViewStatus
 from autosave.core.layout import backup_dir_for, new_database_path
 from autosave.core.naming import DEFAULT_NAMING, NamingTemplate, match_affixes, validate_file_name
 from autosave.core.report import escape_markdown, format_duration, format_time, render_markdown, render_text
 from autosave.core.retention import BackupInfo, RetentionPolicy
-from autosave.core.rotation import list_backups
+from autosave.storage.rotation import list_backups
 from autosave.core.scheduler import Action, AutosaveScheduler, SchedulerConfig, State
-from autosave.core.session import AutosaveSession, SaveResult
+from autosave.storage.session import AutosaveSession, SaveResult
 from autosave.core.sqlite_header import (
     HEADER_SIZE,
     MAGIC,
     MIN_PAGE_SIZE,
     SqliteHeader,
-    inspect_database_file,
     parse_header,
-    verify_copy,
 )
+from autosave.storage.header_check import inspect_database_file, verify_copy
 from autosave.core.timestamps import MAX_MILLIS, format_millis, parse_millis
 
 ITERATIONS = 2500

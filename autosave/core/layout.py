@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass
 from typing import Callable
 
-from .naming import truncate_utf8
+from .naming import truncate_utf8, utf8_length
 
 __all__ = [
     "BACKUP_DIR_SUFFIX",
@@ -126,13 +126,22 @@ def path_key(text: str) -> str:
 
 
 def default_backup_dir(database_path: str) -> str:
-    """``<folder of the database>/<database file name>.backups``."""
+    """``<folder of the database>/<database file name>.backups``.
+
+    A file name too long for that (over ``MAX_COMPONENT_BYTES - len(".backups")``
+    UTF-8 bytes) is shortened and followed by ``-<key>``, the :func:`path_key` of
+    the normalized absolute database path, so two long names that only differ at
+    the end never share (or prune) each other's backups.
+    """
     absolute = _absolute(_check_path(database_path, "database_path"), "database_path")
     directory, name = os.path.split(absolute)
     if not name:
         raise ValueError("database_path has no file name")
-    folder = truncate_utf8(name, MAX_COMPONENT_BYTES - len(BACKUP_DIR_SUFFIX)) + BACKUP_DIR_SUFFIX
-    return os.path.join(directory, folder)
+    room = MAX_COMPONENT_BYTES - len(BACKUP_DIR_SUFFIX)
+    if utf8_length(name) <= room:
+        return os.path.join(directory, name + BACKUP_DIR_SUFFIX)
+    short = truncate_utf8(name, room - KEY_LENGTH - 1)
+    return os.path.join(directory, f"{short}-{path_key(os.path.normcase(absolute))}{BACKUP_DIR_SUFFIX}")
 
 
 def backup_dir_for(database_path: str, configured: str | None = "", project: ProjectLocation | None = None) -> str:
@@ -180,13 +189,14 @@ def backup_dir_for(database_path: str, configured: str | None = "", project: Pro
     return os.path.join(os.path.normpath(base), folder)
 
 
-def new_database_path(original_path: object, exists: Callable[[str], bool] = os.path.lexists) -> str | None:
+def new_database_path(original_path: object, exists: Callable[[str], bool]) -> str | None:
     """``<original_path>.bndb`` when nothing exists there yet, else ``None``.
 
     The database Autosave creates for a file that has none must never replace an
     existing file, so any existing entry (including a dangling link) means "no".
-    Inputs that are not usable paths, and paths that already name a database, also
-    give ``None``.
+    ``exists(path)`` answers that (the caller passes ``os.path.lexists``; this
+    module itself never touches the file system).  Inputs that are not usable
+    paths, and paths that already name a database, also give ``None``.
     """
     if not isinstance(original_path, str) or not original_path.strip() or "\x00" in original_path:
         return None

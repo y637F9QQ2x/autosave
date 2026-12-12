@@ -111,10 +111,11 @@ def test_templates_must_be_strings(value):
         ("{stem}.{timestamp}.", "db", "", "ends with a dot"),
         ("{stem}.{timestamp} ", "db", "", "ends with a dot or a space"),
         ("aux.{stem}{timestamp}", "db", "", "reserved device name"),
-        ("{stem}.{timestamp}", "CON", "", "reserved device name"),
-        ("{stem}.{timestamp}", "lpt1", "", "reserved device name"),
-        ("{stem}.{timestamp}", "com\u00b9 ", "", "reserved device name"),
-        ("{stem}{timestamp}", TEMP_PREFIX + "x", "", "reserved for temporary files"),
+        # Reserved starts written by the template itself (a stem is escaped instead, see below).
+        ("CON.{stem}{timestamp}", "db", "", "reserved device name"),
+        ("lpt1.{stem}.{timestamp}", "db", "", "reserved device name"),
+        ("com\u00b9 .{stem}{timestamp}", "db", "", "reserved device name"),
+        (TEMP_PREFIX + "{stem}{timestamp}", "x", "", "reserved for temporary files"),
         ("{stem}{timestamp}{ext}", "db", "/x", "path separator"),
         ("{stem}{timestamp}{ext}", "db", "\\x", "path separator"),
         ("{stem}{timestamp}{ext}", "d\nb", "", "control character"),
@@ -124,6 +125,56 @@ def test_rendering_validates_the_resulting_name(template, stem, ext, message):
     with pytest.raises(NamingError) as info:
         NamingTemplate(template).render_millis(stem, ext, STAMP)
     assert message in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "stem, ext, prefix",
+    [
+        ("aux", ".bndb", "_aux."),
+        ("con.exe", ".bndb", "_con.exe."),
+        ("nul.sys", ".bndb", "_nul.sys."),
+        ("CON", ".bndb", "_CON."),
+        ("lpt1", "", "_lpt1."),
+        ("com¹ ", "", "_com¹ ."),
+        (TEMP_PREFIX + "x", ".bndb", "_" + TEMP_PREFIX + "x."),
+    ],
+)
+def test_stems_that_would_start_a_refused_name_are_escaped(stem, ext, prefix):
+    """A database called aux.bndb or con.exe.bndb (or a project file called CON) can be backed up too."""
+    template = NamingTemplate(DEFAULT_NAMING)
+    assert template.affixes(stem, ext) == (prefix, ext)
+    name = template.render_millis(stem, ext, STAMP)
+    assert name == prefix + "20090213T233130.123Z" + ext
+    validate_file_name(name)
+    assert template.match(name, stem, ext) == STAMP
+    assert template.match(name[1:], stem, ext) is None  # the unescaped spelling is not one of its backups
+
+
+@pytest.mark.parametrize(
+    "template, stem, expected",
+    [
+        ("{stem}.{timestamp}{ext}", "sample.exe", "sample.exe.20090213T233130.123Z.bndb"),
+        ("{stem}.{timestamp}{ext}", "auxiliary", "auxiliary.20090213T233130.123Z.bndb"),
+        ("{stem}.{timestamp}{ext}", "con2", "con2.20090213T233130.123Z.bndb"),
+        ("{stem}{timestamp}{ext}", "con", "con20090213T233130.123Z.bndb"),  # "con2009..." is not a device
+        ("{stem}-{timestamp}{ext}", "aux", "aux-20090213T233130.123Z.bndb"),
+        ("{timestamp}.{stem}{ext}", "aux", "20090213T233130.123Z.aux.bndb"),  # the stem does not start it
+        ("x{stem}.{timestamp}{ext}", "con", "xcon.20090213T233130.123Z.bndb"),
+        ("{stem}.{timestamp}{ext}", ".autosave", ".autosave.20090213T233130.123Z.bndb"),
+    ],
+)
+def test_names_that_were_valid_do_not_change(template, stem, expected):
+    parsed = NamingTemplate(template)
+    assert parsed.render_millis(stem, ".bndb", STAMP) == expected
+    assert parsed.match(expected, stem, ".bndb") == STAMP
+
+
+def test_escaped_stems_stay_within_the_stem_limit():
+    template = NamingTemplate(DEFAULT_NAMING)
+    stem = "con." + "x" * 200
+    prefix, _ = template.affixes(stem, ".bndb")
+    assert prefix.startswith("_con.") and utf8_length(prefix) == MAX_STEM_BYTES + 1  # the stem, then "."
+    assert template.match(template.render_millis(stem, ".bndb", STAMP), stem, ".bndb") == STAMP
 
 
 def test_rendering_rejects_bad_times():

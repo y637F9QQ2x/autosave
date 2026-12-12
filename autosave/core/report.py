@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from types import MappingProxyType
 from typing import Sequence
 
-from .session import BackupSummary, SessionStatus
+from .status import BackupSummary, SessionStatus
 
 __all__ = [
     "describe_state",

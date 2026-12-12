@@ -22,6 +22,8 @@ def _python_files(base: str, skip: tuple[str, ...] = ()) -> list[str]:
 
 PACKAGE_FILES = [os.path.join(ROOT, "__init__.py")] + _python_files(PACKAGE)
 CORE_FILES = _python_files(os.path.join(PACKAGE, "core"))
+STORAGE_FILES = _python_files(os.path.join(PACKAGE, "storage"))
+DELETION_MODULE = os.path.join(PACKAGE, "storage", "deletion.py")
 TEST_FILES = _python_files(os.path.join(ROOT, "tests"))
 ADAPTER = os.path.join(PACKAGE, "bn_adapter.py")
 PLUGIN = os.path.join(PACKAGE, "plugin.py")
@@ -64,9 +66,12 @@ def test_file_lists_are_complete():
         "autosave/core/__init__.py",
         "autosave/core/scheduler.py",
         "autosave/core/retention.py",
-        "autosave/core/rotation.py",
+        "autosave/storage/__init__.py",
+        "autosave/storage/deletion.py",
+        "autosave/storage/rotation.py",
+        "autosave/storage/session.py",
     } <= names
-    assert CORE_FILES and TEST_FILES
+    assert CORE_FILES and STORAGE_FILES and TEST_FILES
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -92,9 +97,10 @@ def test_package_imports_are_relative(path):
             assert top in sys.stdlib_module_names, f"{_rel(path)} imports {module}"
 
 
-@pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
+@pytest.mark.parametrize("path", CORE_FILES + STORAGE_FILES, ids=_rel)
 def test_core_has_no_module_level_mutable_state(path):
-    """Module-level names in the core are constants: no lists, dicts or sets to mutate."""
+    """Module-level names in the core (and in the file-system layer) are constants:
+    no lists, dicts or sets to mutate."""
     for node in _tree(path).body:
         targets = []
         if isinstance(node, ast.Assign):
@@ -111,6 +117,126 @@ def test_core_has_no_module_level_mutable_state(path):
         )
 
 
+def _core_classes() -> dict[str, ast.ClassDef]:
+    found = {}
+    for path in CORE_FILES + STORAGE_FILES:
+        for node in _tree(path).body:
+            if isinstance(node, ast.ClassDef):
+                found[node.name] = node
+    return found
+
+
+def _has_no_instance_state(node: ast.ClassDef) -> bool:
+    """``__slots__ = ()``: instances of the class cannot hold any state."""
+    for item in node.body:
+        if isinstance(item, ast.Assign) and [getattr(t, "id", None) for t in item.targets] == ["__slots__"]:
+            return isinstance(item.value, ast.Tuple) and not item.value.elts
+    return False
+
+
+@pytest.mark.parametrize("path", CORE_FILES + STORAGE_FILES, ids=_rel)
+def test_core_creates_no_stateful_objects_at_module_level(path):
+    """No module-level instance of a core class (such as LiveFiles) that could carry state between calls."""
+    classes = _core_classes()
+    assert "LiveFiles" in classes
+    for node in _tree(path).body:
+        if isinstance(node, ast.Assign):
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            value = node.value
+        else:
+            continue
+        if not isinstance(value, ast.Call):
+            continue
+        func = value.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+        if name in classes:
+            assert name != "LiveFiles" and _has_no_instance_state(classes[name]), (
+                f"{_rel(path)}:{node.lineno} creates a module-level {name}"
+            )
+
+
+# Names that read or write the file system.  The core works on values only: every
+# file access lives in autosave/storage (and in the adapter and plugin modules).
+FILE_SYSTEM_MODULES = {"shutil", "tempfile", "pathlib", "glob", "fileinput", "sqlite3", "io", "mmap", "fcntl", "msvcrt"}
+FILE_SYSTEM_OS = {
+    "access", "chdir", "chmod", "close", "fdopen", "fstat", "fsync", "ftruncate", "link", "listdir", "lseek", "lstat",
+    "makedirs", "mkdir", "open", "pread", "pwrite", "read", "readlink", "remove", "removedirs", "rename", "renames",
+    "replace", "rmdir", "scandir", "stat", "statvfs", "symlink", "truncate", "unlink", "utime", "walk", "write",
+}
+FILE_SYSTEM_OS_PATH = {
+    "exists", "getatime", "getctime", "getmtime", "getsize", "isdir", "isfile", "islink", "ismount", "lexists",
+    "realpath", "samefile", "sameopenfile", "samestat",
+}
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
+def test_core_does_no_file_io(path):
+    tree = _tree(path)
+    for level, module, _ in _imports(tree):
+        assert level or module.split(".")[0] not in FILE_SYSTEM_MODULES, f"{_rel(path)} imports {module}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id != "open", f"{_rel(path)}:{node.lineno} opens a file"
+        if not isinstance(node, ast.Attribute):
+            continue
+        owner = node.value
+        if isinstance(owner, ast.Name) and owner.id == "os":
+            assert node.attr not in FILE_SYSTEM_OS, f"{_rel(path)}:{node.lineno} uses os.{node.attr}"
+        if isinstance(owner, ast.Attribute) and owner.attr == "path" and getattr(owner.value, "id", None) == "os":
+            assert node.attr not in FILE_SYSTEM_OS_PATH, f"{_rel(path)}:{node.lineno} uses os.path.{node.attr}"
+
+
+def test_core_does_not_import_the_file_system_layer():
+    for path in CORE_FILES:
+        for level, module, names in _imports(_tree(path)):
+            if level >= 2:  # from ..storage... or from .. import storage
+                assert module.split(".")[0] != "storage" and "storage" not in names, (
+                    f"{_rel(path)} imports the file-system layer"
+                )
+
+
+DELETING_OS = {"remove", "unlink", "rmdir", "removedirs"}
+DELETING_SHUTIL = {"rmtree", "move"}
+
+
+def _deletions(tree: ast.AST) -> list[tuple[int, str]]:
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        name, owner = node.func.attr, node.func.value
+        owner_name = owner.id if isinstance(owner, ast.Name) else None
+        if owner_name == "os" and name in DELETING_OS:
+            found.append((node.lineno, f"os.{name}"))
+        elif owner_name == "shutil" and name in DELETING_SHUTIL:
+            found.append((node.lineno, f"shutil.{name}"))
+        elif name in ("unlink", "rmdir") and owner_name != "os":
+            found.append((node.lineno, f"<path>.{name}"))  # pathlib.Path.unlink / rmdir
+    return found
+
+
+@pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
+def test_files_are_deleted_only_by_the_audited_helper(path):
+    """Every deletion goes through storage/deletion.py, which deletes only files
+    Autosave created (its temporary copies and backups) after an allowlist check."""
+    found = _deletions(_tree(path))
+    if path == DELETION_MODULE:
+        assert [what for _, what in found] == ["os.remove"], found
+    else:
+        assert found == [], f"{_rel(path)} deletes files outside the audited helper: {found}"
+
+
+def test_the_deletion_helper_checks_its_allowlist_before_deleting():
+    tree = _tree(DELETION_MODULE)
+    (helper,) = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "delete_own_file"]
+    statements = helper.body[1:]  # after the docstring
+    checks = [node for node in statements if isinstance(node, ast.If)]
+    assert len(checks) == 3 and all(isinstance(check.body[0], ast.Raise) for check in checks)
+    last = statements[-1]
+    assert isinstance(last, ast.Expr) and ast.unparse(last.value) == "os.remove(path)"
+
+
 def test_entry_point_matches_the_required_shape():
     tree = _tree(os.path.join(ROOT, "__init__.py"))
     (handler,) = [node for node in tree.body if isinstance(node, ast.Try)]
@@ -118,15 +244,35 @@ def test_entry_point_matches_the_required_shape():
     assert isinstance(first, ast.ImportFrom) and first.level == 1
     assert first.module == "autosave.plugin" and [(a.name, a.asname) for a in first.names] == [("register", "_r")]
     assert [type(handler.handlers[0].type).__name__, handler.handlers[0].type.id] == ["Name", "ImportError"]
+    # Only a missing Binary Ninja, or an import outside any package, is tolerated.
+    (check,) = handler.handlers[0].body
+    assert isinstance(check, ast.If) and not check.orelse
+    assert ast.unparse(check.test) == "__package__ and (_exc.name or '').partition('.')[0] != 'binaryninja'"
+    (statement,) = check.body
+    assert isinstance(statement, ast.Raise) and statement.exc is None and statement.cause is None
 
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {
     "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "requests", "pickle",
-    "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "sqlite3",
+    "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "sqlite3", "asyncio", "xmlrpc",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork", "kill"}
-SQLITE_MODULE = os.path.join(PACKAGE, "core", "sqlite_backup.py")
+DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork", "forkpty", "kill"}
+DANGEROUS_OS_PREFIXES = ("exec", "spawn", "posix_spawn")
+"""Every ``os.exec*``, ``os.spawn*`` and ``os.posix_spawn*`` variant."""
+
+
+def _dangerous_os(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
+
+
+def test_the_os_rule_covers_every_exec_and_spawn_variant():
+    for name in ("execve", "execvp", "execvpe", "execlp", "spawnve", "spawnvpe", "posix_spawn", "posix_spawnp",
+                 "forkpty", "system", "popen", "startfile", "kill"):
+        assert _dangerous_os(name), name
+    for name in ("replace", "fsync", "scandir", "stat", "makedirs"):
+        assert not _dangerous_os(name), name
+SQLITE_MODULE = os.path.join(PACKAGE, "storage", "sqlite_backup.py")
 # sqlite3 is allowed in exactly one audited module: it copies and checks databases
 # through SQLite's own API (see test_sqlite_use_is_confined_and_read_only).
 AUDITED_EXCEPTIONS = {"sqlite3": {SQLITE_MODULE}}
@@ -149,7 +295,7 @@ def test_no_dynamic_code_processes_or_network(path):
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+                assert not _dangerous_os(func.attr), f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
 
 
 def test_sqlite_use_is_confined_and_read_only():

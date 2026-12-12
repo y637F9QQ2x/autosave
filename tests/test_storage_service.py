@@ -8,8 +8,8 @@ import time
 import pytest
 
 from autosave.core.config import AutosaveConfig
-from autosave.core.service import AutosaveService
-from autosave.core.session import CLOSING
+from autosave.storage.service import AutosaveService
+from autosave.storage.session import CLOSING
 
 
 @pytest.fixture

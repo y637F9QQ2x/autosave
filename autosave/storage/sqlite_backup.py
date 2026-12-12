@@ -34,9 +34,10 @@ import time
 from types import MappingProxyType
 from typing import Callable
 
-from .errors import BackupCancelled, RotationError
+from ..core.errors import BackupCancelled, RotationError
 from .live_file import LiveFiles, read_prefix
-from .sqlite_header import MAGIC, verify_copy
+from ..core.sqlite_header import MAGIC
+from .header_check import verify_copy
 
 try:
     import sqlite3
@@ -46,6 +47,7 @@ except ImportError:  # pragma: no cover - a Python built without SQLite
 __all__ = [
     "AVAILABLE",
     "BUSY_TIMEOUT",
+    "CANCEL_POLL_STEPS",
     "LOCK_TIMEOUT",
     "MAX_RESTARTS",
     "STEP_PAGES",
@@ -74,6 +76,9 @@ another program) holds a lock that blocks it, before it fails with
 :class:`SnapshotLocked`.  Every step that copies pages starts the wait anew."""
 MAX_RESTARTS = 20
 """Times a copy may start over because the source changed before it gives up."""
+CANCEL_POLL_STEPS = 100_000
+"""SQLite virtual-machine instructions between two looks at the Cancel button while
+a copy is checked (a check of a large database can take minutes)."""
 _BLOCKED = (5, 6)
 """SQLITE_BUSY and SQLITE_LOCKED: a step that could not read the source."""
 _monotonic = time.monotonic
@@ -284,25 +289,40 @@ def merge_wal(path: str) -> None:
         raise RotationError(f"cannot finish the copy {path}: SQLite kept journal mode {mode or 'unknown'}")
 
 
-def check_database(path: str, *, thorough: bool = False) -> str | None:
+def check_database(
+    path: str, *, thorough: bool = False, cancelled: Callable[[], bool] | None = None
+) -> str | None:
     """``None`` when SQLite finds no damage in ``path``, else what it found.
 
     ``thorough`` runs ``PRAGMA integrity_check`` (which also compares every index
     with its table) instead of ``PRAGMA quick_check``.  The file is opened
     read-only and immutable, so checking never writes anything.  A schema this
     SQLite cannot fully interpret (unknown collations, modules or functions) is
-    not reported as damage.
+    not reported as damage.  ``cancelled`` is asked every
+    :data:`CANCEL_POLL_STEPS` SQLite instructions while the check runs; when it
+    says so, the check stops with :class:`BackupCancelled`.
     """
     if sqlite3 is None:  # pragma: no cover - a Python built without SQLite
         return None
     statement = "PRAGMA integrity_check(3)" if thorough else "PRAGMA quick_check(3)"
+
+    def stop() -> bool:
+        try:
+            return cancelled is not None and bool(cancelled())
+        except Exception:  # a broken Cancel button must not fail the check
+            return False
+
     try:
         connection = sqlite3.connect(sqlite_uri(path, immutable=True), uri=True)
     except (sqlite3.Error, ValueError, UnicodeError) as exc:
         return f"SQLite cannot open it: {_describe(exc)}"
     try:
+        if cancelled is not None:
+            connection.set_progress_handler(lambda: 1 if stop() else 0, CANCEL_POLL_STEPS)
         rows = connection.execute(statement).fetchall()
     except sqlite3.Error as exc:
+        if stop():  # SQLite reports the interruption as an error
+            raise BackupCancelled("the backup was cancelled") from exc
         text = _describe(exc)
         if any(marker in text for marker in _UNVERIFIABLE):
             return None
@@ -317,18 +337,24 @@ def check_database(path: str, *, thorough: bool = False) -> str | None:
 
 
 def verify_backup(
-    source_path: str, copy_path: str, *, thorough: bool = False, live: LiveFiles | None = None
+    source_path: str,
+    copy_path: str,
+    *,
+    thorough: bool = False,
+    live: LiveFiles | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> str | None:
     """Why ``copy_path`` is not a good backup of ``source_path`` (``None``: it is).
 
     The header and length are checked first (cheap), then SQLite checks the
     content of copies that are SQLite databases.  Files that are not SQLite
     databases are accepted as they are.  ``live`` reads the source (see
-    :mod:`.live_file`); SQLite only ever opens the copy.
+    :mod:`.live_file`); SQLite only ever opens the copy.  ``cancelled`` can stop
+    SQLite's check (:class:`BackupCancelled`, see :func:`check_database`).
     """
     problem = verify_copy(source_path, copy_path, live=live)
     if problem is not None:
         return problem
     if not has_sqlite_magic(copy_path):
         return None
-    return check_database(copy_path, thorough=thorough)
+    return check_database(copy_path, thorough=thorough, cancelled=cancelled)

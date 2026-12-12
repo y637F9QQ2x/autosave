@@ -7,9 +7,9 @@ import threading
 
 import pytest
 
-from autosave.core import live_file
+from autosave.storage import live_file
 from autosave.core.errors import RotationError
-from autosave.core.live_file import FileReader, LiveFiles, default_process_locks, read_prefix
+from autosave.storage.live_file import FileReader, LiveFiles, default_process_locks, read_prefix
 
 
 @pytest.fixture

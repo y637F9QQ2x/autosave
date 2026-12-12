@@ -9,25 +9,25 @@ The checks are the ones SQLite itself applies when it opens a file, no stricter:
 the magic string, a power-of-two page size from 512 to 65536, a usable page size
 of at least 480 bytes, payload fractions 64/32/32, a read version of at most 2 and
 a schema format of at most 4.  A copy that fails them could not be opened anyway.
+
+Everything here works on bytes and numbers only; reading a file and checking it
+is done by :mod:`..storage.header_check`.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, fields
 
-from .errors import ParseError, RotationError
-from .live_file import LiveFiles, read_prefix
+from .errors import ParseError
 from .reader import ByteReader
 
 __all__ = [
     "HEADER_SIZE",
     "MAGIC",
     "SqliteHeader",
-    "inspect_database_file",
     "is_sqlite",
     "parse_header",
-    "verify_copy",
+    "size_problem",
 ]
 
 HEADER_SIZE = 100
@@ -164,41 +164,19 @@ def parse_header(data: bytes | bytearray | memoryview) -> SqliteHeader:
     )
 
 
-def inspect_database_file(path: str) -> SqliteHeader:
-    """Check that the file at ``path`` is a complete SQLite database file.
+def size_problem(header: SqliteHeader, size: int) -> str | None:
+    """Why a file of ``size`` bytes with ``header`` is not a complete database (``None``: it is).
 
-    The header must parse, the file size must be a whole number of pages, and the
-    file must not be shorter than the page count of a valid header says.  Raises
-    :class:`ParseError` (or ``OSError`` when the file cannot be read).
+    The size must be a whole number of pages, and not shorter than the page count
+    of a valid header says.
     """
-    size = os.path.getsize(path)
-    with open(path, "rb") as handle:
-        head = handle.read(HEADER_SIZE)
-    header = parse_header(head)
+    if not isinstance(header, SqliteHeader):
+        raise TypeError("header must be a SqliteHeader")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError("size must be a non-negative int")
     if size % header.page_size:
-        raise ParseError(f"its size ({size} bytes) is not a whole number of {header.page_size}-byte pages")
+        return f"its size ({size} bytes) is not a whole number of {header.page_size}-byte pages"
     expected = header.expected_size
     if expected is not None and size < expected:
-        raise ParseError(f"it is {size} bytes long, but its header describes {expected} bytes")
-    return header
-
-
-def verify_copy(source_path: str, copy_path: str, *, live: LiveFiles | None = None) -> str | None:
-    """Why ``copy_path`` is not a complete copy of the database at ``source_path``.
-
-    ``None`` means the copy looks complete, or that the source is not an SQLite
-    database (then there is nothing to check against).  ``live`` reads the source
-    when Binary Ninja has it open (see :mod:`.live_file`).
-    """
-    try:
-        if not is_sqlite(read_prefix(source_path, len(MAGIC), live)):
-            return None
-    except (OSError, RotationError):
-        return None
-    try:
-        inspect_database_file(copy_path)
-    except ParseError as exc:
-        return str(exc)
-    except OSError as exc:
-        return exc.strerror or str(exc) or type(exc).__name__
+        return f"it is {size} bytes long, but its header describes {expected} bytes"
     return None

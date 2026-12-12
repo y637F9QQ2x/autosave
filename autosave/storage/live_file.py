@@ -30,7 +30,7 @@ import threading
 from contextlib import contextmanager
 from typing import Iterator
 
-from .errors import RotationError
+from ..core.errors import RotationError
 
 __all__ = [
     "MAX_RETIRED",

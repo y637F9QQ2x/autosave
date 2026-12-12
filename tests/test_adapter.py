@@ -9,7 +9,7 @@ import pytest
 
 from autosave import bn_adapter as adapter
 from autosave.core.config import AutosaveConfig
-from autosave.core.session import SaveResult, ViewStatus
+from autosave.storage.session import SaveResult, ViewStatus
 
 
 @pytest.fixture
@@ -71,6 +71,43 @@ def test_modal_dialog_detection(bn, qt, monkeypatch):
     assert adapter.modal_dialog_active() is False
     monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", None)
     assert adapter.modal_dialog_active() is False
+
+
+def test_pyside6_is_only_used_after_binaryninjaui(bn, qt, monkeypatch, tmp_path):
+    """Binary Ninja's own Qt bindings come first; without them PySide6 is not touched."""
+    from PySide6 import QtGui
+
+    qt.QApplication.modal_widget = object()
+    assert adapter.modal_dialog_active() is True and adapter.reveal_folder(str(tmp_path)) is True
+    opened = len(QtGui.QDesktopServices.opened)
+    monkeypatch.setitem(sys.modules, "binaryninjaui", None)  # the import fails
+    assert adapter.ui_enabled() is True
+    assert adapter.modal_dialog_active() is False
+    assert adapter.reveal_folder(str(tmp_path)) is False
+    assert len(QtGui.QDesktopServices.opened) == opened
+
+
+def test_every_function_imports_binaryninjaui_before_pyside6():
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(adapter))
+    checked = 0
+    for function in [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]:
+        imports = sorted(
+            (node for node in ast.walk(function) if isinstance(node, (ast.Import, ast.ImportFrom))),
+            key=lambda node: (node.lineno, node.col_offset),
+        )
+        modules = [
+            alias.name if isinstance(node, ast.Import) else node.module or ""
+            for node in imports
+            for alias in (node.names if isinstance(node, ast.Import) else node.names[:1])
+        ]
+        qt = [index for index, module in enumerate(modules) if module.split(".")[0] == "PySide6"]
+        if qt:
+            checked += 1
+            assert "binaryninjaui" in modules[: qt[0]], function.name
+    assert checked >= 2  # modal_dialog_active and reveal_folder
 
 
 def test_log_event_levels(bn):
@@ -137,6 +174,37 @@ def test_read_settings_skips_unreadable_values(bn, monkeypatch):
 
     monkeypatch.setattr(bn.Settings, "get_integer", broken)
     assert adapter.read_settings() == {"enabled": False}
+
+
+def test_backup_folder_naming_and_retention_come_from_the_user_settings_only(bn, db_view, tmp_path, load_plugin):
+    """A database (resource scope) or project from someone else must not redirect or enlarge the backups."""
+    load_plugin()  # registers the real settings
+    settings = bn.Settings()
+    settings.set_string("autosave.backupDirectory", str(tmp_path / "mine"))
+    session = db_view.file.session_id
+    bn.Settings.resource_values.update({  # values a crafted database could carry
+        (session, "autosave.backupDirectory"): r"\\attacker\share",
+        (session, "autosave.backupNaming"): "{stem}-{timestamp}",
+        (session, "autosave.maxBackups"): 1000,
+        (session, "autosave.keepHourly"): 720,
+        (session, "autosave.keepDaily"): 3650,
+        (session, "autosave.maxBackupSizeMiB"): 0,
+        (session, "autosave.enabled"): False,
+        (session, "autosave.intervalSeconds"): 1200,
+    })
+    config, warnings = adapter.read_config(db_view)
+    defaults = AutosaveConfig()
+    assert warnings == ()
+    assert config.backup_directory == str(tmp_path / "mine")
+    assert (config.naming, config.max_backups, config.keep_hourly, config.keep_daily, config.max_backup_mib) == (
+        defaults.naming, defaults.max_backups, defaults.keep_hourly, defaults.keep_daily, defaults.max_backup_mib)
+    # The per-file values of the other settings still apply.
+    assert config.auto_start is False and config.interval == 1200
+    assert adapter.read_config()[0].auto_start is True and adapter.read_config()[0].interval == defaults.interval
+    # The user-only settings cannot be stored per file in the first place.
+    scope = bn.SettingsScope.SettingsResourceScope
+    assert not settings.set_string("autosave.backupDirectory", r"\\other\share", db_view, scope)
+    assert settings.set_integer("autosave.intervalSeconds", 600, db_view, scope)
 
 
 # -------------------------------------------------------------------- views

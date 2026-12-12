@@ -23,6 +23,7 @@ __all__ = [
     "MAX_DIRECTORY_LENGTH",
     "MIB",
     "SETTING_FIELDS",
+    "USER_SCOPE_KEYS",
     "AutosaveConfig",
     "SettingField",
     "coerce_config",
@@ -66,6 +67,13 @@ SETTING_FIELDS: tuple[SettingField, ...] = (
 )
 _BY_KEY = MappingProxyType({field.key: field for field in SETTING_FIELDS})
 _BY_ATTRIBUTE = MappingProxyType({field.attribute: field for field in SETTING_FIELDS})
+USER_SCOPE_KEYS = frozenset(
+    {"backupDirectory", "backupNaming", "maxBackups", "keepHourly", "keepDaily", "maxBackupSizeMiB"}
+)
+"""Settings read from the user's settings only, never from a project or a database:
+where backups go, how they are named and how many are kept.  A database or project
+from someone else must not be able to send the backups elsewhere (a network share,
+say) or make them fill the disk."""
 
 
 def _check_naming(text: str) -> None:
@@ -276,3 +284,4 @@ def config_field(attribute: str) -> SettingField:
 
 
 assert {item.attribute for item in SETTING_FIELDS} == {item.name for item in fields(AutosaveConfig)}
+assert USER_SCOPE_KEYS <= set(_BY_KEY)

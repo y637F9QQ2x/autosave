@@ -23,9 +23,15 @@ write-ahead log if it has one, and the copy is kept only when no transaction was
 in progress and neither file (sizes, times, SQLite headers) changed while it was
 copied; SQLite then folds the copied log into the private copy.
 
+Every file this module deletes goes through :func:`~.deletion.delete_own_file`:
+only its own temporary copies and backups of the database concerned, directly
+inside their folder, are ever deleted.
+
 Backup names are made with a :class:`NamingTemplate`; a new backup is always named
 later than every existing backup of the same database, even when the wall clock
-went backwards, so names stay unique and in order.
+went backwards (by up to :data:`~.retention.CLOCK_SKEW_TOLERANCE`), so names stay
+unique and in order.  A backup named further ahead than that (made while the clock
+was wrong) does not pin the names of later backups.
 """
 
 from __future__ import annotations
@@ -41,10 +47,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
-from . import sqlite_backup
-from .errors import BackupCancelled, InsufficientSpace, RotationError, VerificationError
-from .live_file import FileReader, LiveFiles, read_prefix
-from .naming import (
+from ..core.errors import BackupCancelled, InsufficientSpace, RotationError, VerificationError
+from ..core.naming import (
     DEFAULT_NAMING,
     TEMP_PREFIX,
     TEMP_SUFFIX,
@@ -52,8 +56,11 @@ from .naming import (
     match_affixes,
     split_name,
 )
-from .retention import BackupInfo, RetentionPolicy
-from .timestamps import MAX_MILLIS, to_millis
+from ..core.retention import CLOCK_SKEW_TOLERANCE, BackupInfo, RetentionPolicy
+from ..core.timestamps import MAX_MILLIS, to_millis
+from . import sqlite_backup
+from .deletion import TEMP_SIDE_SUFFIXES, DeletionRefused, delete_own_file, is_temporary_name
+from .live_file import FileReader, LiveFiles, read_prefix
 
 __all__ = [
     "COPY_CHUNK_SIZE",
@@ -64,6 +71,8 @@ __all__ = [
     "MAX_NAME_ATTEMPTS",
     "MAX_SCAN_ENTRIES",
     "PruneResult",
+    "database_footprint",
+    "discard_backup",
     "list_backups",
     "prune_backups",
     "remove_stale_temp_files",
@@ -76,19 +85,16 @@ _MIB = 1 << 20
 MAX_COPY_ATTEMPTS = 3
 MAX_NAME_ATTEMPTS = 1000
 MAX_SCAN_ENTRIES = 100_000
-"""Directory entries examined per listing; larger folders are only partly listed."""
-TEMP_SIDE_SUFFIXES = ("-journal", "-wal", "-shm")
-"""Files SQLite may create next to a temporary copy while writing it."""
+"""Directory entries examined per listing.  A folder with more entries is not used
+at all (its backups are neither listed nor pruned), so the result never depends on
+the order in which the file system returns them."""
 DATABASE_HEADER_BYTES = 100
 WAL_HEADER_BYTES = 32
-_ONE_SHOT = LiveFiles(process_locks=False)
-"""Opens a descriptor for each read (backups and other files nobody keeps locked)."""
 
 Progress = Callable[[int, int], bool]
 """``progress(bytes or pages done, total) -> keep going``; False cancels the copy."""
 Verifier = Callable[[str], "str | None"]
 """``verify(temporary copy) -> problem``; a problem discards the copy."""
-_TEMP_ENDINGS = tuple(TEMP_SUFFIX + side for side in TEMP_SIDE_SUFFIXES) + (TEMP_SUFFIX,)
 
 
 @dataclass(frozen=True)
@@ -134,13 +140,22 @@ def _reason(exc: BaseException) -> str:
 
 
 def _silent_remove(path: str | None) -> None:
+    """Delete the temporary copy at ``path`` that the calling function created, and
+    the files SQLite may have written next to it; problems are ignored."""
     if path is None:
         return
+    folder = os.path.dirname(os.path.abspath(path))
     for name in (path,) + tuple(path + suffix for suffix in TEMP_SIDE_SUFFIXES):
         try:
-            os.remove(name)
-        except OSError:
+            delete_own_file(name, folder, is_temporary_name)
+        except (OSError, RotationError):
             pass
+
+
+def _backup_names(src_name: str, naming: str | NamingTemplate) -> tuple[str, str]:
+    """``(prefix, suffix)``: the text around the timestamp in the backup names of ``src_name``."""
+    stem, ext = split_name(_check_path(src_name, "src_name"))
+    return _template(naming).affixes(stem, ext)
 
 
 def _signature(path: str) -> tuple[int, int, int, int]:
@@ -148,6 +163,34 @@ def _signature(path: str) -> tuple[int, int, int, int]:
     if not stat.S_ISREG(info.st_mode):
         raise RotationError(f"{path} is not a regular file")
     return (info.st_size, info.st_mtime_ns, info.st_ino, info.st_dev)
+
+
+def _write_ahead_log(path: str) -> tuple[int, float] | None:
+    """Size and modification time of ``<path>-wal``, ``None`` when there is none."""
+    try:
+        info = os.stat(path + "-wal")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_size, info.st_mtime
+
+
+def database_footprint(path: str) -> tuple[int, float]:
+    """``(bytes, last change)`` of the database at ``path`` with its write-ahead log.
+
+    The size is the database's plus that of ``<path>-wal`` (a backup copies the log
+    too, or the pages it holds), the time the later of their modification times (a
+    save in WAL mode may only touch the log).  A missing log counts as nothing;
+    problems with the database itself raise ``OSError``.
+    """
+    info = os.stat(path)
+    size, changed = info.st_size, info.st_mtime
+    log = _write_ahead_log(path)
+    if log is not None:
+        size += log[0]
+        changed = max(changed, log[1])
+    return size, changed
 
 
 def list_backups(
@@ -158,18 +201,22 @@ def list_backups(
     Only regular files whose names the template produces for this source count;
     symbolic links, folders, temporary files and unrelated files are ignored.  A
     missing folder has no backups.  Entries that vanish while the folder is read
-    are skipped.
+    are skipped.  A folder with more than :data:`MAX_SCAN_ENTRIES` entries raises
+    :class:`RotationError` (its backups are neither listed nor pruned).
     """
     template = _template(naming)
     _check_path(backup_dir, "backup_dir")
-    stem, ext = split_name(_check_path(src_name, "src_name"))
-    prefix, suffix = template.affixes(stem, ext)
+    prefix, suffix = _backup_names(src_name, template)
     found: list[BackupInfo] = []
     try:
         with os.scandir(backup_dir) as entries:
             for index, entry in enumerate(entries):
                 if index >= MAX_SCAN_ENTRIES:
-                    break
+                    # Which entries come first depends on the file system: listing
+                    # only some of them would make the result depend on it too.
+                    raise RotationError(
+                        f"{backup_dir} has more than {MAX_SCAN_ENTRIES} entries; its backups are not listed or pruned"
+                    )
                 millis = match_affixes(entry.name, prefix, suffix)
                 if millis is None:
                     continue
@@ -250,7 +297,9 @@ def _copy_once(
     live: LiveFiles | None = None,
 ) -> str | None:
     """Copy byte by byte into a new temporary file; ``None`` when the source changed meanwhile."""
-    files = _ONE_SHOT if live is None else live
+    # Without process locks every read opens and closes its own descriptor, so this
+    # LiveFiles keeps nothing open and needs no closing.
+    files = LiveFiles(process_locks=False) if live is None else live
     before = _signature(src_path)
     if max_bytes is not None and before[0] > max_bytes:
         raise RotationError(f"{src_path} is larger than {max_bytes} bytes")
@@ -484,6 +533,7 @@ def rotate_backup(
     template.render_millis(stem, ext, millis)
     try:
         size = _signature(src_path)[0]
+        log = _write_ahead_log(src_path)
     except OSError as exc:
         raise RotationError(f"cannot read {src_path}: {_reason(exc)}") from exc
     try:
@@ -492,14 +542,17 @@ def rotate_backup(
         raise RotationError(f"cannot create {backup_dir}: {_reason(exc)}") from exc
     if not os.path.isdir(backup_dir):
         raise RotationError(f"{backup_dir} is not a folder")
-    _check_free_space(backup_dir, size, min_free)
+    # A write-ahead log is copied too (or its pages end up in the copy).
+    _check_free_space(backup_dir, size + (0 if log is None else log[0]), min_free)
     try:
         existing = list_backups(backup_dir, label, template)
     except RotationError:
         existing = []
     if existing:
         newest = round(existing[-1].timestamp * 1000)
-        if millis <= newest:
+        # Named after the newest backup if the clock went back a little; a backup
+        # named far ahead (made while the clock was wrong) does not pin the names.
+        if millis <= newest <= millis + round(CLOCK_SKEW_TOLERANCE * 1000):
             millis = newest + 1
     temp_path: str | None = None
     files = LiveFiles() if live is None else live
@@ -567,30 +620,31 @@ def prune_backups(
     policy: RetentionPolicy,
     *,
     protect: Iterable[str] = (),
+    now: float | None = None,
 ) -> PruneResult:
     """Delete the backups of ``src_name`` that ``policy`` does not keep.
 
-    Only regular files directly inside ``backup_dir`` are ever deleted; anything
-    that resolves elsewhere (for example through a link) is reported as failed.
+    ``now`` is the current time (see :meth:`RetentionPolicy.plan`).  Only regular
+    files directly inside ``backup_dir`` whose names are backup names of
+    ``src_name`` are ever deleted (see :func:`~.deletion.delete_own_file`);
+    anything that resolves elsewhere (for example through a link) is reported as
+    failed.
     """
     if not isinstance(policy, RetentionPolicy):
         raise TypeError("policy must be a RetentionPolicy")
     backups = list_backups(backup_dir, src_name, naming)
-    plan = policy.plan(backups, protect)
-    base = os.path.normcase(os.path.realpath(backup_dir))
+    plan = policy.plan(backups, protect, now=now)
+    is_backup = _backup_name_test(src_name, naming)
     deleted: list[str] = []
     failed: list[tuple[str, str]] = []
     for backup in plan.delete:
         try:
-            if os.path.islink(backup.path):
-                failed.append((backup.path, "is a link"))
-                continue
-            if os.path.normcase(os.path.dirname(os.path.realpath(backup.path))) != base:
-                failed.append((backup.path, "is outside the backup folder"))
-                continue
-            os.remove(backup.path)
+            delete_own_file(backup.path, backup_dir, is_backup)
         except FileNotFoundError:
             pass  # already gone, which is what we wanted
+        except DeletionRefused as exc:
+            failed.append((backup.path, str(exc)))
+            continue
         except OSError as exc:
             failed.append((backup.path, _reason(exc)))
             continue
@@ -598,37 +652,65 @@ def prune_backups(
     return PruneResult(deleted=tuple(deleted), failed=tuple(failed), kept=plan.keep)
 
 
+def _backup_name_test(src_name: str, naming: str | NamingTemplate) -> Callable[[str], bool]:
+    """``is_backup(file name)``: whether a name is a backup name of ``src_name``."""
+    prefix, suffix = _backup_names(src_name, naming)
+
+    def is_backup(name: str) -> bool:
+        return match_affixes(name, prefix, suffix) is not None
+
+    return is_backup
+
+
+def discard_backup(path: str, backup_dir: str, src_name: str, naming: str | NamingTemplate = DEFAULT_NAMING) -> None:
+    """Delete the backup at ``path`` that the caller has just written with
+    :func:`rotate_backup` and that then failed a later check.
+
+    Only a file directly inside ``backup_dir`` with a backup name of ``src_name``
+    is deleted (see :func:`~.deletion.delete_own_file`); problems are ignored.
+    """
+    _check_path(path, "path")
+    _check_path(backup_dir, "backup_dir")
+    try:
+        delete_own_file(path, backup_dir, _backup_name_test(src_name, naming))
+    except (OSError, RotationError):
+        pass
+
+
 def remove_stale_temp_files(backup_dir: str, now: float, max_age: float = 3600.0) -> list[str]:
     """Delete temporary backup files older than ``max_age`` seconds; return their paths.
 
     Such files (and the journal files SQLite writes next to them) are left behind
     only when Binary Ninja exits in the middle of a copy.  Errors are ignored:
-    this is housekeeping.
+    this is housekeeping.  Nothing is deleted in a folder with more than
+    :data:`MAX_SCAN_ENTRIES` entries (as :func:`list_backups` does not use it).
     """
     _check_path(backup_dir, "backup_dir")
     now = _finite(now, "now")
     max_age = _finite(max_age, "max_age")
-    removed: list[str] = []
+    stale: list[str] = []
     try:
         with os.scandir(backup_dir) as entries:
             for index, entry in enumerate(entries):
                 if index >= MAX_SCAN_ENTRIES:
-                    break
-                name = entry.name
-                if not name.startswith(TEMP_PREFIX):
-                    continue
-                suffix = next((end for end in _TEMP_ENDINGS if name.endswith(end)), None)
-                if suffix is None or len(name) <= len(TEMP_PREFIX) + len(suffix):
+                    return []
+                if not is_temporary_name(entry.name):
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=False):
                         continue
                     if now - entry.stat(follow_symlinks=False).st_mtime < max_age:
                         continue
-                    os.remove(entry.path)
                 except OSError:
                     continue
-                removed.append(entry.path)
+                stale.append(entry.path)
     except OSError:
         return []
-    return sorted(removed)
+    removed: list[str] = []
+    for path in sorted(stale):
+        try:
+            delete_own_file(path, backup_dir, is_temporary_name)
+        except (OSError, RotationError):
+            continue
+        removed.append(path)
+    return removed

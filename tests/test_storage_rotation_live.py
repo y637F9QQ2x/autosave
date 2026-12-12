@@ -10,11 +10,11 @@ import urllib.parse
 
 import pytest
 
-from autosave.core import live_file, rotation, sqlite_backup
+from autosave.storage import live_file, rotation, sqlite_backup
 from autosave.core.errors import RotationError
-from autosave.core.live_file import LiveFiles
+from autosave.storage.live_file import LiveFiles
 from autosave.core.naming import TEMP_PREFIX
-from autosave.core.rotation import rotate_backup
+from autosave.storage.rotation import rotate_backup
 
 T0 = 1_234_567_890.123
 

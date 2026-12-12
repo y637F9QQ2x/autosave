@@ -56,6 +56,8 @@ _RESERVED = frozenset(
     ["CON", "PRN", "AUX", "NUL"]
     + [f"{device}{suffix}" for device in ("COM", "LPT") for suffix in "123456789¹²³"]
 )
+_STEM_ESCAPE = "_"
+"""Put before a stem that would start a refused name (see :meth:`NamingTemplate.affixes`)."""
 
 
 def utf8_length(text: str) -> int:
@@ -94,6 +96,15 @@ def _literal_char_allowed(char: str) -> bool:
     return char not in _FORBIDDEN
 
 
+def _reserved_start(name: str) -> str | None:
+    """Why a file name that starts like ``name`` is refused because of its start."""
+    if name.split(".", 1)[0].rstrip(" ").upper() in _RESERVED:
+        return "the file name is a reserved device name on Windows"
+    if name.startswith(TEMP_PREFIX):
+        return f"file names starting with {TEMP_PREFIX!r} are reserved for temporary files"
+    return None
+
+
 def validate_file_name(name: str) -> None:
     """Raise :class:`NamingError` unless ``name`` is one portable path component."""
     if not isinstance(name, str):
@@ -110,10 +121,9 @@ def validate_file_name(name: str) -> None:
         raise NamingError("the file name ends with a dot or a space")
     if utf8_length(name) > MAX_NAME_BYTES:
         raise NamingError(f"the file name is longer than {MAX_NAME_BYTES} bytes")
-    if name.split(".", 1)[0].rstrip(" ").upper() in _RESERVED:
-        raise NamingError("the file name is a reserved device name on Windows")
-    if name.startswith(TEMP_PREFIX):
-        raise NamingError(f"file names starting with {TEMP_PREFIX!r} are reserved for temporary files")
+    problem = _reserved_start(name)
+    if problem is not None:
+        raise NamingError(problem)
 
 
 def match_affixes(name: object, prefix: str, suffix: str) -> int | None:
@@ -175,22 +185,38 @@ class NamingTemplate:
 
         ``stem`` and ``ext`` are shortened to :data:`MAX_STEM_BYTES` and
         :data:`MAX_EXT_BYTES` (UTF-8) so very long database names still produce
-        names within the file-system limit.
+        names within the file-system limit.  When the stem starts the name and the
+        name would then be refused for how it starts (a Windows device name such
+        as ``aux.`` or ``con.exe.``, or :data:`TEMP_PREFIX`), the stem is written
+        as ``_<stem>``, so such databases can be backed up too.  Names that are
+        valid as they are never change.
         """
         if not isinstance(stem, str) or not isinstance(ext, str):
             raise TypeError("stem and ext must be str")
         values = {"stem": truncate_utf8(stem, MAX_STEM_BYTES), "ext": truncate_utf8(ext, MAX_EXT_BYTES)}
+        prefix, suffix, stem_first = self._join(values)
+        # The timestamp follows the prefix: any one shows how the final name starts.
+        if stem_first and _reserved_start(prefix + format_millis(0)) is not None:
+            values["stem"] = truncate_utf8(_STEM_ESCAPE + values["stem"], MAX_STEM_BYTES)
+            prefix, suffix, _ = self._join(values)
+        return prefix, suffix
+
+    def _join(self, values: dict[str, str]) -> tuple[str, str, bool]:
+        """``(text before {timestamp}, text after it, whether the stem starts the name)``."""
         before: list[str] = []
         after: list[str] = []
         target = before
+        stem_first = False
         for is_field, value in self._parts:
             if not is_field:
                 target.append(value)
             elif value == "timestamp":
                 target = after
             else:
+                if value == "stem" and target is before and not "".join(before):
+                    stem_first = True
                 target.append(values[value])
-        return "".join(before), "".join(after)
+        return "".join(before), "".join(after), stem_first
 
     def render_millis(self, stem: str, ext: str, millis: int) -> str:
         """The file name for a backup taken at ``millis`` (validated)."""

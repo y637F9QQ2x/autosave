@@ -12,7 +12,7 @@ from typing import Any
 import binaryninja
 
 if not binaryninja.core_ui_enabled():
-    raise binaryninja.UIPluginInHeadlessError("Cannot load binaryninjaui module from headless context.")
+    raise binaryninja.UIPluginInHeadlessError("the fake binaryninjaui is only available with the user interface")
 
 FAKE = True
 

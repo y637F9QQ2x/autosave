@@ -19,7 +19,7 @@ from autosave.core.report import (
     render_text,
 )
 from autosave.core.retention import BackupInfo
-from autosave.core.session import BackupSummary, SessionStatus
+from autosave.core.status import BackupSummary, SessionStatus
 
 NOW = 1_800_000_000.0  # 2027-01-15T08:00:00Z
 TOKYO = timezone(timedelta(hours=9))

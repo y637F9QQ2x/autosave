@@ -7,6 +7,11 @@ backup, so a database that was not touched for a while keeps its history).  This
 is the usual "grandfather-father-son" thinning: recent work is kept in full
 detail, older work at a coarser grain.  The total size limit then applies to the
 wanted backups from the newest to the oldest.
+
+A backup named more than :data:`CLOCK_SKEW_TOLERANCE` after the current time
+(made while the system clock was ahead) does not move the tiers into the future
+when the caller passes the current time: they are then measured back from at
+most that much after it, so one such backup cannot thin away the history.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 __all__ = [
+    "CLOCK_SKEW_TOLERANCE",
     "MAX_BACKUPS",
     "MAX_BYTES",
     "MAX_DAY_OFFSET",
@@ -32,6 +38,11 @@ MAX_TIER = 100_000
 """Upper bound of ``keep_hourly`` and ``keep_daily``."""
 MAX_DAY_OFFSET = 86_400
 """Largest ``day_offset`` (seconds east or west of UTC)."""
+CLOCK_SKEW_TOLERANCE = 3600.0
+"""Seconds a backup may be named after the current time and still count as the
+newest one (the system clock was turned back a little since it was made).  A
+backup named further ahead neither anchors the retention tiers nor the names of
+new backups."""
 _HOUR = 3600
 _DAY = 86_400
 
@@ -89,6 +100,20 @@ def _check_limit(value: object, name: str, upper: int) -> int | None:
     return int(value)
 
 
+def _check_now(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("now must be a number or None")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError("now must be finite") from None
+    if not math.isfinite(result):
+        raise ValueError("now must be finite")
+    return result
+
+
 @dataclass(frozen=True)
 class RetentionPolicy:
     """Keep the newest backups, thinned older ones, within ``max_total_bytes``.
@@ -97,9 +122,11 @@ class RetentionPolicy:
     ``keep_hourly`` and ``keep_daily`` at 0 (the defaults) nothing older is
     wanted.  ``keep_hourly`` additionally wants the newest backup of each of that
     many hours, ``keep_daily`` the newest backup of each of that many days, both
-    counted back from the newest backup.  Hours are UTC hours; days start at
-    midnight ``day_offset`` seconds east of UTC (pass the local UTC offset to get
-    local days).  ``None`` disables ``max_count`` or ``max_total_bytes``.
+    counted back from the newest backup (but from at most
+    :data:`CLOCK_SKEW_TOLERANCE` after ``now`` when :meth:`plan` is given the
+    current time).  Hours are UTC hours; days start at midnight ``day_offset``
+    seconds east of UTC (pass the local UTC offset to get local days).  ``None``
+    disables ``max_count`` or ``max_total_bytes``.
 
     Backups are ordered by timestamp (ties broken by path, so the result never
     depends on input order).  Starting from the newest, wanted backups are kept
@@ -134,7 +161,7 @@ class RetentionPolicy:
             raise ValueError(f"day_offset must be between {-MAX_DAY_OFFSET} and {MAX_DAY_OFFSET} seconds")
         object.__setattr__(self, "day_offset", int(offset))
 
-    def _wanted(self, newest_first: list[BackupInfo], protected: set[str]) -> set[str]:
+    def _wanted(self, newest_first: list[BackupInfo], protected: set[str], now: float | None) -> set[str]:
         wanted: set[str] = set()
         count = len(protected)
         for backup in newest_first:
@@ -147,6 +174,9 @@ class RetentionPolicy:
         if not newest_first:
             return wanted
         reference = newest_first[0].timestamp
+        if now is not None:
+            # A backup named far ahead (the clock was wrong) must not move the tiers.
+            reference = min(reference, now + CLOCK_SKEW_TOLERANCE)
         for span, width, offset in ((self.keep_hourly, _HOUR, 0), (self.keep_daily, _DAY, self.day_offset)):
             if span <= 0:
                 continue
@@ -161,7 +191,13 @@ class RetentionPolicy:
                     wanted.add(backup.path)
         return wanted
 
-    def plan(self, backups: Iterable[BackupInfo], protect: Iterable[str] = ()) -> RetentionPlan:
+    def plan(
+        self, backups: Iterable[BackupInfo], protect: Iterable[str] = (), *, now: float | None = None
+    ) -> RetentionPlan:
+        """Which of ``backups`` to keep and delete.  ``now`` is the current time
+        (POSIX seconds); without it the tiers are measured from the newest backup
+        however far ahead it is named."""
+        current = _check_now(now)
         unique: dict[str, BackupInfo] = {}
         for count, backup in enumerate(backups):
             if count >= MAX_BACKUPS:
@@ -176,7 +212,7 @@ class RetentionPolicy:
             protect = (protect,)
         protected = {path for path in protect if isinstance(path, str)} & set(unique)
         newest_first = sorted(unique.values(), key=lambda b: (b.timestamp, b.path), reverse=True)
-        wanted = self._wanted(newest_first, protected)
+        wanted = self._wanted(newest_first, protected, current)
         total = sum(unique[path].size for path in protected)
         keep: list[BackupInfo] = []
         delete: list[BackupInfo] = []
@@ -195,6 +231,8 @@ class RetentionPolicy:
         delete.reverse()
         return RetentionPlan(keep=tuple(keep), delete=tuple(delete))
 
-    def apply(self, backups: Iterable[BackupInfo], protect: Iterable[str] = ()) -> list[str]:
-        """Paths of the backups to delete, oldest first."""
-        return [backup.path for backup in self.plan(backups, protect).delete]
+    def apply(
+        self, backups: Iterable[BackupInfo], protect: Iterable[str] = (), *, now: float | None = None
+    ) -> list[str]:
+        """Paths of the backups to delete, oldest first (``now`` as for :meth:`plan`)."""
+        return [backup.path for backup in self.plan(backups, protect, now=now).delete]

@@ -1,8 +1,8 @@
 """Binary Ninja glue: view state, saving, settings, logging and UI notifications.
 
 This is the only module besides ``plugin.py`` that talks to Binary Ninja.  It turns
-views into :class:`~.core.session.ViewStatus` objects for the core and performs
-the saves the core asks for.
+views into :class:`~.storage.session.ViewStatus` objects for the autosave sessions
+and performs the saves they ask for.
 
 Saves run on Binary Ninja's main thread (Binary Ninja runs database saves there
 anyway).  Right before saving, still on the main thread, the session's guard is
@@ -21,9 +21,9 @@ from typing import Any, Callable
 
 import binaryninja as bn
 
-from .core.config import SETTING_FIELDS, AutosaveConfig, coerce_config
+from .core.config import SETTING_FIELDS, USER_SCOPE_KEYS, AutosaveConfig, coerce_config
 from .core.layout import ProjectLocation, backup_file_name, path_key
-from .core.session import SaveResult, ViewStatus
+from .storage.session import SaveResult, ViewStatus
 
 __all__ = [
     "BUSY_STATES",
@@ -97,6 +97,7 @@ def modal_dialog_active() -> bool:
     if not ui_enabled():
         return False
     try:
+        import binaryninjaui  # noqa: F401  (Binary Ninja's own Qt bindings come first)
         from PySide6.QtWidgets import QApplication
     except Exception:
         return False
@@ -202,21 +203,25 @@ def read_settings(resource: Any = None) -> dict[str, Any]:
     """Current values of the registered ``autosave.*`` settings.
 
     With a ``resource`` (a view), per-file and per-project values override the
-    user's settings, as everywhere in Binary Ninja.
+    user's settings, as everywhere in Binary Ninja, except for the settings in
+    :data:`~.core.config.USER_SCOPE_KEYS` (backup folder, naming and retention):
+    those are always read without the resource, so a value stored in a database or
+    a project from someone else is never used.
     """
     settings = bn.Settings()
     values: dict[str, Any] = {}
     for item in SETTING_FIELDS:
         key = SETTINGS_PREFIX + item.key
+        view = None if item.key in USER_SCOPE_KEYS else resource
         try:
             if not settings.contains(key):
                 continue
             if item.kind == "bool":
-                values[item.key] = settings.get_bool(key, resource)
+                values[item.key] = settings.get_bool(key, view)
             elif item.kind == "int":
-                values[item.key] = settings.get_integer(key, resource)
+                values[item.key] = settings.get_integer(key, view)
             else:
-                values[item.key] = settings.get_string(key, resource)
+                values[item.key] = settings.get_string(key, view)
         except Exception:
             continue
     return values
@@ -328,7 +333,7 @@ def _project_backups(project_file: Any, filename: str) -> tuple[str | None, Proj
 
 
 def probe(bv: Any) -> ViewStatus:
-    """What the core needs to know about ``bv`` right now."""
+    """What an autosave session needs to know about ``bv`` right now."""
     file = bv.file
     name = display_name(bv)
     if file.raw is None:  # the file was closed
@@ -390,7 +395,7 @@ def _progress_func(progress: Callable[[int, int], bool] | None) -> Callable[[int
 
 
 class BinaryViewOps:
-    """The core's view operations for a Binary Ninja view."""
+    """The view operations of an autosave session, for a Binary Ninja view."""
 
     def __init__(self, bv: Any) -> None:
         self._bv = bv
@@ -513,6 +518,7 @@ def reveal_folder(path: str) -> bool:
     if not ui_enabled():
         return False
     try:
+        import binaryninjaui  # noqa: F401  (Binary Ninja's own Qt bindings come first)
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
 

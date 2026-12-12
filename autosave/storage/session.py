@@ -31,15 +31,23 @@ import time
 from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 
-from .config import MIB, AutosaveConfig
-from .errors import AutosaveError, BackupCancelled, InsufficientSpace, RotationError, SchedulerError, VerificationError
-from .layout import DATABASE_EXTENSION, ProjectLocation, backup_dir_for, new_database_path
-from .retention import BackupInfo
-from .rotation import list_backups, prune_backups, remove_stale_temp_files, rotate_backup
-from .scheduler import Action, AutosaveScheduler, State
+from ..core.config import MIB, AutosaveConfig
+from ..core.errors import AutosaveError, BackupCancelled, InsufficientSpace, RotationError, SchedulerError, VerificationError
+from ..core.layout import DATABASE_EXTENSION, ProjectLocation, backup_dir_for, new_database_path
+from ..core.retention import CLOCK_SKEW_TOLERANCE
+from ..core.scheduler import Action, AutosaveScheduler, State
+from ..core.status import AUTO, USER, BackupSummary, SessionStatus, summarize_backups
+from .header_check import verify_copy
 from .live_file import LiveFiles
+from .rotation import (
+    database_footprint,
+    discard_backup,
+    list_backups,
+    prune_backups,
+    remove_stale_temp_files,
+    rotate_backup,
+)
 from .sqlite_backup import verify_backup
-from .sqlite_header import verify_copy
 
 __all__ = [
     "AUTO",
@@ -66,10 +74,6 @@ __all__ = [
 
 CLOSING = "closing"
 """Suspension reason used while the UI closes a file."""
-AUTO = "auto"
-"""Origin of a session started because the file was opened (Start Automatically)."""
-USER = "user"
-"""Origin of a session the user started (Enable for This File, or a one-off save)."""
 PROBE_FAILURE_LIMIT = 3
 """Consecutive failures to read a view's state after which its session ends."""
 MAX_MESSAGE_LENGTH = 500
@@ -116,57 +120,6 @@ class SessionEvent:
 
 
 @dataclass(frozen=True)
-class BackupSummary:
-    """The backups of one database that are on disk right now."""
-
-    count: int
-    total_bytes: int
-    oldest: float | None
-    newest: float | None
-    items: tuple[BackupInfo, ...] = ()
-    """Newest first."""
-
-
-@dataclass(frozen=True)
-class SessionStatus:
-    """A consistent snapshot of a session for status displays."""
-
-    name: str
-    automatic: bool
-    state: str
-    suspended: str | None
-    modified: bool
-    database_path: str | None
-    backup_directory: str | None
-    seconds_until_save: float | None
-    last_save: float | None
-    """Wall-clock time (POSIX seconds) of the last successful save."""
-    last_backup: str | None
-    saves: int
-    save_failures: int
-    backups: int
-    """Backups made by this session (since the file was opened)."""
-    backup_failures: int
-    deferrals: int
-    last_error: str | None
-    finished: bool
-    backup_state: str | None = None
-    """Why backups are not being made: ``"off"``, ``"too_large"``, ``"no_space"``,
-    ``"failed"`` or ``"cancelled"`` (``None`` when the last backup worked)."""
-    backup_note: str | None = None
-    """A sentence explaining :attr:`backup_state`."""
-    baseline: str | None = None
-    """The backup of the database as it was before this session first saved it."""
-    held: bool = False
-    """Paused with Pause All Files."""
-    origin: str = USER
-    inventory: BackupSummary | None = None
-    """The backups on disk (only filled in when asked for)."""
-    last_backup_time: float | None = None
-    """Wall-clock time of the last backup this session made."""
-
-
-@dataclass(frozen=True)
 class BackupLocation:
     """Where the backups of a database go, and the name they are named after."""
 
@@ -185,6 +138,7 @@ class Progress(Protocol):
 
 
 class _NoProgress:
+    __slots__ = ()  # no instance state: one shared instance is enough
     cancelled = False
 
     def report(self, text: str) -> None:
@@ -231,13 +185,6 @@ def describe_error(exc: BaseException) -> str:
 
 def _mib(size: int) -> str:
     return f"{size / MIB:.1f} MiB"
-
-
-def _remove_quietly(path: str) -> None:
-    try:
-        os.remove(path)
-    except OSError:
-        pass
 
 
 Signature = tuple[int, int, int, int]
@@ -294,20 +241,6 @@ def backup_location(
     if not name:
         return None
     return BackupLocation(database_path=database_path, directory=directory, name=name)
-
-
-def summarize_backups(backups: list[BackupInfo]) -> BackupSummary:
-    """Totals of ``backups`` (as :func:`~.rotation.list_backups` returns them, oldest first)."""
-    items = tuple(sorted(backups, key=lambda backup: (backup.timestamp, backup.path), reverse=True))
-    if not items:
-        return BackupSummary(count=0, total_bytes=0, oldest=None, newest=None, items=())
-    return BackupSummary(
-        count=len(items),
-        total_bytes=sum(backup.size for backup in items),
-        oldest=items[-1].timestamp,
-        newest=items[0].timestamp,
-        items=items,
-    )
 
 
 class AutosaveSession:
@@ -839,7 +772,8 @@ class AutosaveSession:
         if location is None:
             raise AutosaveError(f"{database_path} is not a usable path")
         try:
-            size = os.path.getsize(database_path)
+            # With its write-ahead log: the log is copied too (or its pages end up in the copy).
+            size = database_footprint(database_path)[0]
         except OSError as exc:
             raise AutosaveError(f"cannot read {database_path} ({describe_error(exc)})") from exc
         limit = config.max_backup_bytes
@@ -857,7 +791,9 @@ class AutosaveSession:
                 self._progress.report(f"Autosave: checking the backup of {self._name}")
             except Exception:
                 pass
-            return verify_backup(database_path, copy, thorough=thorough, live=self._live)
+            return verify_backup(
+                database_path, copy, thorough=thorough, live=self._live, cancelled=lambda: self._progress.cancelled
+            )
 
         try:
             path = rotate_backup(
@@ -883,7 +819,7 @@ class AutosaveSession:
             ) from exc
         problem = verify_copy(database_path, path, live=self._live)  # cheap re-check of the renamed file
         if problem is not None:
-            _remove_quietly(path)
+            discard_backup(path, location.directory, location.name, config.naming)  # the copy just written
             raise AutosaveError(f"the copy was not a complete database ({problem}) and was deleted")
         self._last_backup = path
         self._last_backup_time = now
@@ -914,15 +850,20 @@ class AutosaveSession:
             if location is None:
                 raise AutosaveError(f"{database_path} is not a usable path")
             try:
-                changed_at = os.stat(database_path).st_mtime
+                # In WAL mode a save may only change the write-ahead log.
+                changed_at = database_footprint(database_path)[1]
             except OSError as exc:
                 raise AutosaveError(f"cannot read {database_path} ({describe_error(exc)})") from exc
             try:
                 existing = list_backups(location.directory, location.name, config.naming)
             except RotationError:
                 existing = []
-            if existing and existing[-1].timestamp >= changed_at:
-                self._baseline = existing[-1].path  # already backed up since its last change
+            # A backup named far in the future (made while the clock was wrong) says
+            # nothing about when it was made: only plausible names count.
+            latest = self._wall_clock() + CLOCK_SKEW_TOLERANCE
+            plausible = [backup for backup in existing if backup.timestamp <= latest]
+            if plausible and plausible[-1].timestamp >= changed_at:
+                self._baseline = plausible[-1].path  # already backed up since its last change
                 return
             if self._progress.cancelled:
                 raise BackupCancelled("the backup was cancelled")
@@ -952,6 +893,7 @@ class AutosaveSession:
                 config.naming,
                 config.retention_policy(self._utc_offset(now)),
                 protect=protect,
+                now=now,
             )
         except Exception as exc:  # the new backup stays valid whatever happens here
             events.append(

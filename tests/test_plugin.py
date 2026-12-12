@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from autosave.core.config import SETTING_FIELDS, AutosaveConfig
+from autosave.core.config import SETTING_FIELDS, USER_SCOPE_KEYS, AutosaveConfig
 from autosave.core.layout import default_backup_dir
 from autosave.core.naming import DEFAULT_NAMING, TEMP_PREFIX, NamingTemplate
 
@@ -83,11 +83,17 @@ def test_settings_schema_matches_the_core(bn, load_plugin):
     defaults = AutosaveConfig()
     kinds = {"bool": "boolean", "int": "number", "str": "string", "naming": "string"}
     assert {f"autosave.{item.key}" for item in SETTING_FIELDS} == set(bn.Settings.schema)
+    assert USER_SCOPE_KEYS == {"backupDirectory", "backupNaming", "maxBackups", "keepHourly", "keepDaily",
+                               "maxBackupSizeMiB"}
     for item in SETTING_FIELDS:
         schema = bn.Settings.schema[f"autosave.{item.key}"]
         assert schema["type"] == kinds[item.kind]
         assert schema["default"] == getattr(defaults, item.attribute)
-        assert "ignore" not in schema  # every setting can be set per project and per file too
+        if item.key in USER_SCOPE_KEYS:
+            # Folder, naming and retention: user settings only (never from a project or a database).
+            assert schema["ignore"] == ["SettingsProjectScope", "SettingsResourceScope"], item.key
+        else:
+            assert "ignore" not in schema  # the other settings can be set per project and per file too
         assert schema["title"] and schema["description"]
         if item.kind == "int":
             assert (schema["minValue"], schema["maxValue"]) == (item.minimum, item.maximum)

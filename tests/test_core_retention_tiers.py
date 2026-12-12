@@ -72,6 +72,32 @@ def test_tiers_are_measured_from_the_newest_backup():
     assert kept(plan) == [f"/b/d{day}" for day in range(7)]
 
 
+def test_a_backup_named_far_ahead_does_not_anchor_the_tiers():
+    """One backup made while the clock was years ahead must not thin away the real history."""
+    hourly = [BackupInfo(f"/b/h{hour}", 1, BASE - hour * HOUR) for hour in range(72)]  # three days, BASE is 08:00Z
+    future = BackupInfo("/b/future", 1, BASE + 4 * 365 * DAY)
+    policy = RetentionPolicy(max_count=2, max_total_bytes=None, keep_hourly=24, keep_daily=7)
+    plan = policy.plan(hourly + [future], now=BASE)
+    # Measured back from at most an hour after now: the hours from now back (23 of
+    # them, plus the hour of tolerance) and the newest backup of each of the days.
+    expected = {"/b/future"} | {f"/b/h{hour}" for hour in range(23)} | {"/b/h33", "/b/h57"}
+    assert set(kept(plan)) == expected
+    assert {b.path for b in plan.delete} == {b.path for b in hourly} - expected
+    assert policy.apply(hourly + [future], now=BASE) == [b.path for b in plan.delete]
+    # Without the current time the policy is unchanged: everything is measured from the newest name.
+    assert set(kept(policy.plan(hourly + [future]))) == {"/b/future", "/b/h0"}
+    # A newest backup within the tolerance still anchors the tiers as before.
+    near = BackupInfo("/b/near", 1, BASE + 1800)
+    assert policy.plan(hourly + [near], now=BASE) == policy.plan(hourly + [near])
+
+
+@pytest.mark.parametrize("now, error", [("now", TypeError), (True, TypeError), (float("nan"), ValueError),
+                                         (float("inf"), ValueError), (10**400, ValueError)])
+def test_the_current_time_must_be_a_finite_number(now, error):
+    with pytest.raises(error):
+        RetentionPolicy().plan(at(0), now=now)
+
+
 def test_size_limit_applies_to_the_wanted_backups_without_gaps():
     items = [BackupInfo(f"/b/h{hour}", 4, BASE - hour * HOUR) for hour in range(6)]
     plan = RetentionPolicy(max_count=1, max_total_bytes=10, keep_hourly=6).plan(items)

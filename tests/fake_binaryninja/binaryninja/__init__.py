@@ -22,7 +22,9 @@ from typing import Any, Callable, Iterator
 FAKE = True
 
 # ===================================================================== enums
-# Values copied from binaryninja/enums.py.
+# The names and values of the public API's enums that the plugin uses (they must match
+# binaryninja/enums.py, which is MIT-licensed); test_api_conformance.py compares them
+# with an installed Binary Ninja.
 
 
 class AnalysisState(enum.IntEnum):
