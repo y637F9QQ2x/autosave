@@ -1,5 +1,5 @@
 """End-to-end: backups of manual saves, pausing, Start Automatically, per-file
-settings, recovery commands, clearer feedback and the status report."""
+opt-outs, recovery commands, clearer feedback and the status report."""
 
 from __future__ import annotations
 
@@ -186,27 +186,32 @@ def test_files_disabled_by_hand_are_not_picked_up_again(bn, ui, load_plugin, clo
     assert not service.opted_out(db_view.file.session_id)
 
 
-def test_a_file_can_opt_out_with_its_own_setting(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+def test_a_file_can_opt_out_with_its_own_state(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
     plugin = load_plugin()
     service = controlled(plugin, clock, wall)
-    assert bn.Settings().set_bool("autosave.enabled", False, db_view, bn.SettingsScope.SettingsResourceScope)
+    # A setting can no longer be stored for one file; the file's own state (what Disable for This
+    # File stores when the user keeps it off for later openings) opts it out instead.
+    assert not bn.Settings().set_bool("autosave.enabled", False, db_view, bn.SettingsScope.SettingsResourceScope)
+    db_view.store_metadata("autosave.state", '{"neverAutosave": true, "version": 1}')
     ui.simulate_open(db_view)
     assert len(service) == 0
     other = bn.open_database(str(tmp_path / "other.bndb"))
     ui.simulate_open(other)
     assert service.is_automatic(other.file.session_id)
     run(bn, "Show Status", db_view)
-    assert "Start Automatically is off for it" in bn.reports[-1]["contents"]
+    assert "Disable for This File was used, and kept for later openings" in bn.reports[-1]["contents"]
 
 
-def test_per_file_save_delay(bn, ui, load_plugin, clock, wall, db_view):
+def test_per_file_save_delay_is_ignored(bn, ui, load_plugin, clock, wall, db_view):
     plugin = load_plugin()
     service = controlled(plugin, clock, wall)
-    bn.Settings().set_integer("autosave.intervalSeconds", 1200, db_view, bn.SettingsScope.SettingsResourceScope)
+    scope = bn.SettingsScope.SettingsResourceScope
+    assert not bn.Settings().set_integer("autosave.intervalSeconds", 1200, db_view, scope)  # refused
+    bn.Settings.resource_values[(db_view.file.session_id, "autosave.intervalSeconds")] = 1200  # a database carries it
     ui.simulate_open(db_view)
     db_view.set_comment_at(0x50, "x")
     service.run_once()
-    assert service.status(db_view.file.session_id).seconds_until_save == 1200
+    assert service.status(db_view.file.session_id).seconds_until_save == 300  # the user's setting
     run(bn, "Enable for This File", db_view)
     assert bn.logs("info", "Autosave is already enabled for sample.exe.bndb.")
 

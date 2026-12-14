@@ -124,6 +124,7 @@ FUNCTIONS: list[tuple[str, str, Any]] = [
     ("binaryview", "BinaryView.set_comment_at", fake.FakeBinaryView.set_comment_at),
     ("binaryview", "BinaryView.store_metadata", fake.FakeBinaryView.store_metadata),
     ("binaryview", "BinaryView.query_metadata", fake.FakeBinaryView.query_metadata),
+    ("binaryview", "BinaryView.remove_metadata", fake.FakeBinaryView.remove_metadata),
     ("binaryview", "BinaryView.define_user_symbol", fake.FakeBinaryView.define_user_symbol),
     ("filemetadata", "FileMetadata.save_auto_snapshot", fake.FakeFileMetadata.save_auto_snapshot),
     ("filemetadata", "FileMetadata.create_database", fake.FakeFileMetadata.create_database),
@@ -234,6 +235,22 @@ def test_top_level_names_used_by_autosave_are_exported():
             isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
             for node in _module(module).body
         ), f"{module} defines __all__, star exports may hide names"
+
+
+def test_settings_are_copied_into_the_resource_scope_unless_they_ignore_it():
+    """Why the stand-in copies settings into a view's resource scope when it is opened
+    (binaryninja.snapshot_resource_settings) and why every Autosave setting ignores
+    the project and resource scopes: the real API documents both."""
+    doc = " ".join((ast.get_docstring(_definition("settings", "Settings")) or "").split())
+    assert (
+        "settings from the *'default'* schema that impact analysis are serialized from Default, User, and Project "
+        "scope into Resource scope during initial BinaryView analysis" in doc
+    )
+    assert "regardless if Default, User, or Project settings have been modified" in doc
+    assert (
+        'should use the *"ignore"* property to exclude *"SettingsProjectScope"* and *"SettingsResourceScope"*' in doc
+    )
+    assert '"ignore"' in doc and "SettingsResourceScope" in doc
 
 
 def test_saving_marshals_to_the_main_thread_and_takes_no_lock():

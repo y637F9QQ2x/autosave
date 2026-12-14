@@ -121,6 +121,10 @@ def notifications() -> list[UIContextNotification]:
 
 
 def simulate_open(view: Any) -> tuple[FileContext, ViewFrame]:
+    """The UI opens ``view``: its initial analysis copies the settings into its
+    resource scope (see ``binaryninja.snapshot_resource_settings``), then the
+    open notification is sent."""
+    binaryninja.snapshot_resource_settings(view)
     file = FileContext(view.file)
     frame = ViewFrame(view, file)
     for notification in notifications():

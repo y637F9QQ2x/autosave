@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from autosave import bn_adapter as adapter
-from autosave.core.config import AutosaveConfig
+from autosave.core.config import SETTING_FIELDS, AutosaveConfig
 from autosave.storage.session import SaveResult, ViewStatus
 
 
@@ -176,8 +176,10 @@ def test_read_settings_skips_unreadable_values(bn, monkeypatch):
     assert adapter.read_settings() == {"enabled": False}
 
 
-def test_backup_folder_naming_and_retention_come_from_the_user_settings_only(bn, db_view, tmp_path, load_plugin):
-    """A database (resource scope) or project from someone else must not redirect or enlarge the backups."""
+def test_backup_folder_naming_and_retention_come_from_the_user_settings_only(bn, db_view, tmp_path, load_plugin,
+                                                                             monkeypatch):
+    """A database (resource scope) or project from someone else must not redirect or enlarge the backups,
+    and no value a database carries (an older version's copy, or a crafted one) reaches any setting."""
     load_plugin()  # registers the real settings
     settings = bn.Settings()
     settings.set_string("autosave.backupDirectory", str(tmp_path / "mine"))
@@ -191,20 +193,37 @@ def test_backup_folder_naming_and_retention_come_from_the_user_settings_only(bn,
         (session, "autosave.maxBackupSizeMiB"): 0,
         (session, "autosave.enabled"): False,
         (session, "autosave.intervalSeconds"): 1200,
+        (session, "autosave.maxDeferSeconds"): 0,
+        (session, "autosave.createDatabase"): True,
+        (session, "autosave.trimSnapshots"): True,
+        (session, "autosave.backupsEnabled"): False,
+        (session, "autosave.baselineBackup"): False,
+        (session, "autosave.thoroughCheck"): True,
     })
-    config, warnings = adapter.read_config(db_view)
+    resources = []
+    for getter in ("get_bool", "get_integer", "get_string"):
+        original = getattr(bn.Settings, getter)
+
+        def spy(self, key, resource=None, _original=original):
+            resources.append(resource)
+            return _original(self, key, resource)
+
+        monkeypatch.setattr(bn.Settings, getter, spy)
+    config, warnings = adapter.read_config()
     defaults = AutosaveConfig()
     assert warnings == ()
+    assert len(resources) == len(SETTING_FIELDS) and set(resources) == {None}  # never read with a view
     assert config.backup_directory == str(tmp_path / "mine")
     assert (config.naming, config.max_backups, config.keep_hourly, config.keep_daily, config.max_backup_mib) == (
         defaults.naming, defaults.max_backups, defaults.keep_hourly, defaults.keep_daily, defaults.max_backup_mib)
-    # The per-file values of the other settings still apply.
-    assert config.auto_start is False and config.interval == 1200
-    assert adapter.read_config()[0].auto_start is True and adapter.read_config()[0].interval == defaults.interval
-    # The user-only settings cannot be stored per file in the first place.
+    # The other settings are the user's too: none of the values the database carries applies.
+    assert config == AutosaveConfig(backup_directory=str(tmp_path / "mine"))
+    assert not hasattr(adapter.BinaryViewOps(db_view), "read_config")  # sessions use the user-wide settings
+    # No setting can be stored per file in the first place.
     scope = bn.SettingsScope.SettingsResourceScope
     assert not settings.set_string("autosave.backupDirectory", r"\\other\share", db_view, scope)
-    assert settings.set_integer("autosave.intervalSeconds", 600, db_view, scope)
+    assert not settings.set_integer("autosave.intervalSeconds", 600, db_view, scope)
+    assert not settings.set_bool("autosave.enabled", True, db_view, scope)
 
 
 # -------------------------------------------------------------------- views

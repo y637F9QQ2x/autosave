@@ -297,13 +297,24 @@ class PluginCommand:
 
 
 class Settings:
-    """Dict-backed settings; every instance shares the default schema."""
+    """Dict-backed settings; every instance shares the default schema.
+
+    Like the real API (the notes in the ``Settings`` docstring of
+    ``binaryninja/settings.py``, pinned by test_api_conformance.py), the first
+    analysis of a view copies every registered setting that does not ignore
+    ``SettingsResourceScope`` from the user (or default) scope into that view's
+    resource scope, where it overrides later changes to the user scope: see
+    :func:`snapshot_resource_settings`.  A value a database already carries is kept,
+    and it is returned for a key even when the key now ignores the resource scope
+    (the pessimistic reading of a database saved before the key did).
+    """
 
     groups: dict[str, str] = {}
     schema: dict[str, dict[str, Any]] = {}
     values: dict[str, Any] = {}
     resource_values: dict[tuple[Any, str], Any] = {}
-    """``(file session id, key) -> value`` set with SettingsResourceScope."""
+    """``(file session id, key) -> value`` set with SettingsResourceScope, copied
+    there when a view is first analyzed, or carried by a database."""
     _types = {"array", "boolean", "number", "string", "object"}
     _zero = {"boolean": False, "number": 0, "string": "", "array": [], "object": {}}
 
@@ -403,6 +414,25 @@ class Settings:
         cls.schema.clear()
         cls.values.clear()
         cls.resource_values.clear()
+
+
+def snapshot_resource_settings(view: Any) -> list[str]:
+    """Copy the registered settings into ``view``'s resource scope, as Binary Ninja
+    does during a view's initial analysis: every key whose ``ignore`` property does
+    not list ``SettingsResourceScope`` gets its current user (or default) value,
+    unless the view's database already carries a value for it.  Returns the keys
+    copied.  Called when a non-Raw view is created and when the UI opens a file."""
+    session = Settings._resource_id(view)
+    if session is None:
+        return []
+    copied = []
+    settings = Settings()
+    for key, entry in sorted(Settings.schema.items()):
+        if "SettingsResourceScope" in entry.get("ignore", []) or (session, key) in Settings.resource_values:
+            continue
+        Settings.resource_values[(session, key)] = settings._get(key)
+        copied.append(key)
+    return copied
 
 
 # ========================================================== background tasks
@@ -735,6 +765,10 @@ class FakeFileMetadata:
     def serialize(self) -> bytes:
         payload = {
             "original": self.original_filename,
+            "settings": {
+                key: value for (session, key), value in sorted(Settings.resource_values.items(), key=repr)
+                if session == self.session_id
+            },
             "snapshot": self.snapshots,
             "views": {name: view._state() for name, view in sorted(self.views.items())},
         }
@@ -812,6 +846,8 @@ class FakeBinaryView:
         self.file.views[view_type] = self
         if view_type != "Raw" and "Raw" not in self.file.views:
             FakeBinaryView(data, file=self.file, view_type="Raw")
+        if view_type != "Raw":
+            snapshot_resource_settings(self)  # the initial analysis of the view
 
     def __repr__(self) -> str:
         return f"<FakeBinaryView {self.view_type}: {self.file.filename}>"
@@ -1006,6 +1042,27 @@ def open_database(path: str, data: bytes = b"\x90" * 64, *, view_type: str = "PE
     view = FakeBinaryView(data, file=file, view_type=view_type)
     with open(path, "wb") as handle:
         handle.write(file.serialize())
+    return view
+
+
+def reopen_database(path: str, *, view_type: str = "PE") -> FakeBinaryView:
+    """Test helper: open a database the fake saved as a new file, the way Binary Ninja
+    reads a ``.bndb`` back: the view gets the saved data, comments and metadata, and
+    the file's resource scope the settings the database carries (then the usual
+    first-analysis copy fills in the rest)."""
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        (blob,) = connection.execute("SELECT data FROM snapshot").fetchone()
+    finally:
+        connection.close()
+    payload = json.loads(bytes(blob).decode("utf-8"))
+    state = payload["views"][view_type]
+    file = FakeFileMetadata(path, original_filename=payload["original"], has_database=True)
+    for key, value in payload.get("settings", {}).items():
+        Settings.resource_values[(file.session_id, key)] = value
+    view = FakeBinaryView(bytes.fromhex(state["data"]), file=file, view_type=view_type)
+    view.comments = {int(address, 16): text for address, text in state["comments"].items()}
+    view.metadata = dict(state["metadata"])
     return view
 
 

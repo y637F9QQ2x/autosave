@@ -83,17 +83,19 @@ def test_settings_schema_matches_the_core(bn, load_plugin):
     defaults = AutosaveConfig()
     kinds = {"bool": "boolean", "int": "number", "str": "string", "naming": "string"}
     assert {f"autosave.{item.key}" for item in SETTING_FIELDS} == set(bn.Settings.schema)
-    assert USER_SCOPE_KEYS == {"backupDirectory", "backupNaming", "maxBackups", "keepHourly", "keepDaily",
-                               "maxBackupSizeMiB"}
+    # Every setting is the user's: Binary Ninja copies a setting without this "ignore" into each file's
+    # resource scope when the file is first opened, and a user-scope change then no longer reaches it.
+    assert USER_SCOPE_KEYS == {"enabled", "intervalSeconds", "maxDeferSeconds", "createDatabase", "trimSnapshots",
+                               "backupsEnabled", "baselineBackup", "backupDirectory", "backupNaming", "maxBackups",
+                               "keepHourly", "keepDaily", "maxBackupSizeMiB", "thoroughCheck"}
+    assert USER_SCOPE_KEYS == {item.key for item in SETTING_FIELDS}
     for item in SETTING_FIELDS:
         schema = bn.Settings.schema[f"autosave.{item.key}"]
         assert schema["type"] == kinds[item.kind]
         assert schema["default"] == getattr(defaults, item.attribute)
-        if item.key in USER_SCOPE_KEYS:
-            # Folder, naming and retention: user settings only (never from a project or a database).
-            assert schema["ignore"] == ["SettingsProjectScope", "SettingsResourceScope"], item.key
-        else:
-            assert "ignore" not in schema  # the other settings can be set per project and per file too
+        # User settings only (never from a project or a database).
+        assert schema["ignore"] == ["SettingsProjectScope", "SettingsResourceScope"], item.key
+        assert "resource scope" not in schema["description"].lower(), item.key
         assert schema["title"] and schema["description"]
         if item.kind == "int":
             assert (schema["minValue"], schema["maxValue"]) == (item.minimum, item.maximum)

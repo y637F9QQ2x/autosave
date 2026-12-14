@@ -58,12 +58,15 @@ def _user_only(properties: dict[str, Any]) -> dict[str, Any]:
     return {**properties, "ignore": list(USER_ONLY_SCOPES)}
 
 
-# The backup folder, naming and retention settings (USER_SCOPE_KEYS) come from the
-# user's settings only, so a database or project from someone else cannot redirect
-# or enlarge the backups.  Only the other settings can also be set per project or
-# per file (Binary Ninja's project and resource scopes); Autosave reads them for
-# each file it saves.
-SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
+# Every setting comes from the user's settings only (USER_SCOPE_KEYS): each one
+# ignores Binary Ninja's project and resource scopes.  Binary Ninja copies every
+# setting that does not into a file's resource scope when the file is first opened
+# (and keeps it in the database), after which a change in the user's settings would
+# no longer reach that file.  It also keeps a database or project from someone else
+# from redirecting or enlarging the backups or turning autosaving on for itself.
+# A single file is kept from being autosaved with Disable for This File instead
+# (stored in the file's own metadata, see core/view_state.py).
+_SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
     (
         "autosave.enabled",
         _boolean(
@@ -71,7 +74,7 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
             "Start Automatically",
             "Autosave every file opened in the user interface. Turning this off also stops autosaving the open "
             "files it started; files enabled with Plugins > Autosave > Enable for This File keep autosaving. "
-            "Set it for one file (resource scope) to never autosave that file.",
+            "To keep one file from being autosaved, use Plugins > Autosave > Disable for This File.",
         ),
     ),
     (
@@ -131,73 +134,61 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
     ),
     (
         "autosave.backupDirectory",
-        _user_only(
-            {
-                "title": "Backup Folder",
-                "type": "string",
-                "default": "",
-                "description": "Empty: a folder named <database>.backups next to each database (for files in a "
-                "project: <project folder>.autosave-backups next to the project). Otherwise each database gets "
-                "its own subfolder in this folder. A relative path is relative to the database's folder.",
-                "uiSelectionAction": "directory",
-            }
-        ),
+        {
+            "title": "Backup Folder",
+            "type": "string",
+            "default": "",
+            "description": "Empty: a folder named <database>.backups next to each database (for files in a "
+            "project: <project folder>.autosave-backups next to the project). Otherwise each database gets "
+            "its own subfolder in this folder. A relative path is relative to the database's folder.",
+            "uiSelectionAction": "directory",
+        },
     ),
     (
         "autosave.backupNaming",
-        _user_only(
-            {
-                "title": "Backup File Name",
-                "type": "string",
-                "default": AutosaveConfig().naming,
-                "description": "Template for backup file names. {stem} is the database name without its "
-                "extension (required), {timestamp} the UTC time of the backup (required), {ext} the "
-                "extension. {{ and }} are literal braces.",
-            }
-        ),
+        {
+            "title": "Backup File Name",
+            "type": "string",
+            "default": AutosaveConfig().naming,
+            "description": "Template for backup file names. {stem} is the database name without its "
+            "extension (required), {timestamp} the UTC time of the backup (required), {ext} the "
+            "extension. {{ and }} are literal braces.",
+        },
     ),
     (
         "autosave.maxBackups",
-        _user_only(
-            _number(
-                "max_backups",
-                "Recent Backups to Keep",
-                "The newest backups of each database are always kept (within the size limit). Older ones are "
-                "deleted unless the hourly or daily backups keep them.",
-            )
+        _number(
+            "max_backups",
+            "Recent Backups to Keep",
+            "The newest backups of each database are always kept (within the size limit). Older ones are "
+            "deleted unless the hourly or daily backups keep them.",
         ),
     ),
     (
         "autosave.keepHourly",
-        _user_only(
-            _number(
-                "keep_hourly",
-                "Hourly Backups (Hours)",
-                "Also keep the newest backup of each hour for this many hours, counted back from the newest "
-                "backup. 0 keeps no hourly backups.",
-            )
+        _number(
+            "keep_hourly",
+            "Hourly Backups (Hours)",
+            "Also keep the newest backup of each hour for this many hours, counted back from the newest "
+            "backup. 0 keeps no hourly backups.",
         ),
     ),
     (
         "autosave.keepDaily",
-        _user_only(
-            _number(
-                "keep_daily",
-                "Daily Backups (Days)",
-                "Also keep the newest backup of each day (local time) for this many days, counted back from the "
-                "newest backup. 0 keeps no daily backups.",
-            )
+        _number(
+            "keep_daily",
+            "Daily Backups (Days)",
+            "Also keep the newest backup of each day (local time) for this many days, counted back from the "
+            "newest backup. 0 keeps no daily backups.",
         ),
     ),
     (
         "autosave.maxBackupSizeMiB",
-        _user_only(
-            _number(
-                "max_backup_mib",
-                "Backup Size Limit (MiB)",
-                "Total size of the kept backups of each database. The oldest backups are deleted first, "
-                "and no backup is made of a database larger than the limit. 0 means no limit.",
-            )
+        _number(
+            "max_backup_mib",
+            "Backup Size Limit (MiB)",
+            "Total size of the kept backups of each database. The oldest backups are deleted first, "
+            "and no backup is made of a database larger than the limit. 0 means no limit.",
         ),
     ),
     (
@@ -210,6 +201,8 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
         ),
     ),
 )
+SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = tuple((key, _user_only(properties)) for key, properties in _SETTINGS)
+"""``(key, properties)`` of every setting as registered: all of them user settings only."""
 
 _REGISTERED = False
 _SERVICE: AutosaveService | None = None
@@ -284,9 +277,9 @@ def _now() -> float:
     return _SERVICE.wall_time() if _SERVICE is not None else time.time()
 
 
-def _file_config(view: Any) -> AutosaveConfig:
-    """The settings that apply to ``view`` (its per-file and per-project values included)."""
-    return adapter.read_config(view)[0]
+def _settings() -> AutosaveConfig:
+    """The current settings (the user's: they apply to every file alike)."""
+    return adapter.read_config()[0]
 
 
 def _save_problem(view: Any, config: AutosaveConfig) -> str | None:
@@ -305,8 +298,8 @@ def _save_problem(view: Any, config: AutosaveConfig) -> str | None:
 
 
 def _location(view: Any) -> tuple[BackupLocation | None, AutosaveConfig, bool]:
-    """``(where the backups of view go, its settings, whether it is in a project)``."""
-    config = _file_config(view)
+    """``(where the backups of view go, the settings, whether it is in a project)``."""
+    config = _settings()
     status = adapter.probe(view)
     if status.closed:
         return None, config, False
@@ -325,13 +318,17 @@ def _newest_first(location: BackupLocation, config: AutosaveConfig) -> list[Back
 def enable_for_file(bv: Any) -> None:
     autosave = _require_sessions()
     view, key, name = _target(bv)
-    autosave.refresh_config(force=True)
-    config = _file_config(view)
+    config = autosave.refresh_config(force=True)
     when = f"unsaved changes are saved {format_duration(config.interval)} after the first change"
     if autosave.add(key, adapter.BinaryViewOps(view), name=name, automatic=True, origin=USER):
         adapter.log_event("info", f"Autosave enabled for {name}: {when}.")
     else:
         adapter.log_event("info", f"Autosave is already enabled for {name}.")
+    if adapter.never_autosave(view):
+        if adapter.set_never_autosave(view, False):
+            adapter.log_event("info", f"Autosave will also start for {name} again when it is opened.")
+        else:
+            adapter.log_event("warn", f"Autosave could not clear the choice to keep {name} from being autosaved.")
     problem = _save_problem(view, config)
     if problem is not None:
         adapter.show_message("warn", f"Autosave is enabled for {name}, but it cannot save it yet.\n\n{problem}")
@@ -339,23 +336,31 @@ def enable_for_file(bv: Any) -> None:
 
 @_command("Disable for This File")
 def disable_for_file(bv: Any) -> None:
-    _, key, name = _target(bv)
-    if service().remove(key, opt_out=True):
+    view, key, name = _target(bv)
+    if not service().remove(key, opt_out=True):
+        adapter.log_event("info", f"Autosave was not enabled for {name}.")
+        return
+    adapter.log_event("info", f"Autosave disabled for {name} until it is closed.")
+    keep_off = adapter.ask_yes_no(
+        f"Autosave is off for {name} until it is closed.\n\nAlso keep it off when {name} is opened again? "
+        "The choice is stored in its database when the file is next saved; Plugins > Autosave > Enable for "
+        "This File turns autosaving back on."
+    )
+    if not keep_off:
+        return
+    if adapter.set_never_autosave(view, True):
         adapter.log_event(
-            "info",
-            f"Autosave disabled for {name} until it is closed. To never autosave it, set Start Automatically "
-            "to off for this file (Settings, resource scope).",
+            "info", f"Autosave stays off for {name} when it is opened again (once its database has been saved)."
         )
     else:
-        adapter.log_event("info", f"Autosave was not enabled for {name}.")
+        adapter.log_event("warn", f"Autosave could not store the choice to keep {name} from being autosaved.")
 
 
 @_command("Save and Back Up Now")
 def save_now(bv: Any) -> None:
     autosave = _require_sessions()
     view, key, name = _target(bv)
-    autosave.refresh_config(force=True)
-    config = _file_config(view)
+    config = autosave.refresh_config(force=True)
     problem = _save_problem(view, config)
     if problem is not None:
         adapter.show_message("warn", problem)
@@ -584,9 +589,14 @@ def _why_not_autosaved(autosave: AutosaveService, view: Any, key: int) -> str:
         return "Autosave is off in this session (see above)."
     if autosave.opted_out(key):
         return "Disable for This File was used. Enable for This File turns autosave back on."
-    config = _file_config(view)
+    if adapter.never_autosave(view):
+        return (
+            "Disable for This File was used, and kept for later openings (stored in its database). "
+            "Enable for This File turns autosave back on."
+        )
+    config = _settings()
     if not config.auto_start:
-        return "Start Automatically is off for it. Use Plugins > Autosave > Enable for This File."
+        return "Start Automatically is off. Use Plugins > Autosave > Enable for This File."
     problem = _save_problem(view, config)
     if problem is not None:
         return problem
@@ -655,7 +665,12 @@ def command_table() -> list[tuple[str, str, Callable[[Any], None], Callable[[Any
     """``(name, description, action, is_valid)`` for every command."""
     return [
         (MENU + "Enable for This File", "Autosave this file and keep rolling backups", enable_for_file, _can_enable),
-        (MENU + "Disable for This File", "Stop autosaving this file until it is closed", disable_for_file, _can_disable),
+        (
+            MENU + "Disable for This File",
+            "Stop autosaving this file until it is closed (optionally also when it is opened again)",
+            disable_for_file,
+            _can_disable,
+        ),
         (
             MENU + "Save and Back Up Now",
             "Save this file's database now and back it up (when Keep Rolling Backups is on)",
@@ -686,7 +701,7 @@ def command_table() -> list[tuple[str, str, Callable[[Any], None], Callable[[Any
 def _adopt(autosave: AutosaveService, view: Any) -> None:
     """Autosave ``view`` if Start Automatically applies to it."""
     view, key, name = _target(view)
-    if autosave.opted_out(key) or not _file_config(view).auto_start:
+    if autosave.opted_out(key) or not _settings().auto_start or adapter.never_autosave(view):
         return
     autosave.add(key, adapter.BinaryViewOps(view), name=name, automatic=True, origin=AUTO)
 

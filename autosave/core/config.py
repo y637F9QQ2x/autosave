@@ -67,13 +67,13 @@ SETTING_FIELDS: tuple[SettingField, ...] = (
 )
 _BY_KEY = MappingProxyType({field.key: field for field in SETTING_FIELDS})
 _BY_ATTRIBUTE = MappingProxyType({field.attribute: field for field in SETTING_FIELDS})
-USER_SCOPE_KEYS = frozenset(
-    {"backupDirectory", "backupNaming", "maxBackups", "keepHourly", "keepDaily", "maxBackupSizeMiB"}
-)
+USER_SCOPE_KEYS = frozenset(field.key for field in SETTING_FIELDS)
 """Settings read from the user's settings only, never from a project or a database:
-where backups go, how they are named and how many are kept.  A database or project
-from someone else must not be able to send the backups elsewhere (a network share,
-say) or make them fill the disk."""
+all of them.  Binary Ninja copies every setting that does not ignore its project and
+resource scopes into a file's resource scope when the file is first opened, and a
+change in the user's settings then no longer reaches that file.  And a database or
+project from someone else must not be able to send the backups elsewhere (a network
+share, say), make them fill the disk, or turn autosaving on for itself."""
 
 
 def _check_naming(text: str) -> None:
@@ -284,4 +284,4 @@ def config_field(attribute: str) -> SettingField:
 
 
 assert {item.attribute for item in SETTING_FIELDS} == {item.name for item in fields(AutosaveConfig)}
-assert USER_SCOPE_KEYS <= set(_BY_KEY)
+assert USER_SCOPE_KEYS == set(_BY_KEY)

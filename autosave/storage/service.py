@@ -8,8 +8,9 @@ The service lock only ever guards the session table, never a save, so calls from
 the UI thread return immediately even while a save is in progress.
 
 Configuration: the provider gives the user-wide settings; a session whose view
-operations offer ``read_config()`` reads its own (per-file or per-project
-settings in Binary Ninja) whenever the user-wide settings are reloaded.  Sessions
+operations offer ``read_config()`` reads its own whenever the user-wide settings
+are reloaded (the Binary Ninja adapter offers none: every Autosave setting is the
+user's, so all of its sessions use the user-wide settings).  Sessions
 started automatically end when Start Automatically is turned off, and once it is
 turned on again, :attr:`AutosaveService.adopting` tells the UI to start sessions
 for files that are already open.

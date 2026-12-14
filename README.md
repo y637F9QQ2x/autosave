@@ -159,8 +159,8 @@ All commands are in **Plugins > Autosave**:
 
 | Command | What it does |
 | --- | --- |
-| Enable for This File | Start autosaving the current file (needed when `autosave.enabled` is off). Warns when the file cannot be saved yet. |
-| Disable for This File | Stop autosaving the current file until it is closed. |
+| Enable for This File | Start autosaving the current file (needed when `autosave.enabled` is off). Also undoes a **Disable for This File** that was kept for later openings. Warns when the file cannot be saved yet. |
+| Disable for This File | Stop autosaving the current file until it is closed. It then asks whether to keep the file off when it is opened again; that choice is stored in the file's database (see [Limitations](#limitations)). |
 | Save and Back Up Now | Save the current file's database now and back it up (when backups are on). The outcome is shown in a message box. |
 | Show Status | A report of every autosaved file: state, next save, last save, backups made and kept, the backup folder, last problem. |
 | Pause All Files | Stop saving and backing up every file (including files opened later) until **Resume All Files** or until Binary Ninja restarts. **Save and Back Up Now** still works. |
@@ -173,15 +173,13 @@ All commands are in **Plugins > Autosave**:
 All settings are in **Settings > Autosave**. Changes take effect within about ten
 seconds, also for files that are already open.
 
-The backup folder, naming and retention settings (`autosave.backupDirectory`,
-`autosave.backupNaming`, `autosave.maxBackups`, `autosave.keepHourly`,
-`autosave.keepDaily` and `autosave.maxBackupSizeMiB`) are taken from your user
-settings only, so a database or project from someone else cannot send your
-backups elsewhere (to a network share, say) or make them use more space. A
-folder you set yourself may be anywhere, a network folder included. The other
-settings can also be set for one project or one file (Binary Ninja's project and
-resource scopes), for example a longer save delay for one large database, or
-`autosave.enabled` off for a file that should never be autosaved.
+All of these settings are taken from your user settings only: Binary Ninja does
+not store them in a file's database or a project, so a change reaches every
+open file, and a database or project from someone else cannot change them: it
+cannot send your backups elsewhere (to a network share, say), make them use more
+space, or turn autosaving on for itself. A folder you set yourself may be
+anywhere, a network folder included. To keep one file from being autosaved, use
+**Disable for This File** and keep it off when it is opened again.
 
 | Setting | Title | Default | Meaning |
 | --- | --- | --- | --- |
@@ -192,12 +190,12 @@ resource scopes), for example a longer save delay for one large database, or
 | `autosave.trimSnapshots` | Trim Snapshots When Saving | off | Trim older database snapshots when autosaving (smaller databases, no snapshot history). |
 | `autosave.backupsEnabled` | Keep Rolling Backups | on | Back up the database after every autosave and every save made outside Autosave. |
 | `autosave.baselineBackup` | Back Up Before the First Autosave | on | Back up a database as it was before Autosave first writes to it. |
-| `autosave.backupDirectory` | Backup Folder | empty | Where backups go; see below. User settings only. |
-| `autosave.backupNaming` | Backup File Name | `{stem}.{timestamp}{ext}` | Backup file name template; see below. User settings only. |
-| `autosave.maxBackups` | Recent Backups to Keep | 10 | Newest backups always kept per database (1 to 1000). User settings only. |
-| `autosave.keepHourly` | Hourly Backups (Hours) | 24 | Hours for which the newest backup of each hour is also kept (0 to 720). User settings only. |
-| `autosave.keepDaily` | Daily Backups (Days) | 7 | Days for which the newest backup of each day is also kept (0 to 3650). User settings only. |
-| `autosave.maxBackupSizeMiB` | Backup Size Limit (MiB) | 2048 | Total size of the kept backups per database in MiB; 0 means no limit. User settings only. |
+| `autosave.backupDirectory` | Backup Folder | empty | Where backups go; see below. |
+| `autosave.backupNaming` | Backup File Name | `{stem}.{timestamp}{ext}` | Backup file name template; see below. |
+| `autosave.maxBackups` | Recent Backups to Keep | 10 | Newest backups always kept per database (1 to 1000). |
+| `autosave.keepHourly` | Hourly Backups (Hours) | 24 | Hours for which the newest backup of each hour is also kept (0 to 720). |
+| `autosave.keepDaily` | Daily Backups (Days) | 7 | Days for which the newest backup of each day is also kept (0 to 3650). |
+| `autosave.maxBackupSizeMiB` | Backup Size Limit (MiB) | 2048 | Total size of the kept backups per database in MiB; 0 means no limit. |
 | `autosave.thoroughCheck` | Thorough Backup Check | off | Check backups with SQLite's full `integrity_check` instead of `quick_check`. |
 
 Out-of-range numbers are clamped and an unusable backup file name template falls
@@ -264,8 +262,15 @@ you plan to change it, so the backup stays as it was).
   runs.
 * Backups of saves made outside Autosave are made only for files Autosave is
   autosaving.
-* "Disable for This File" lasts until the file is closed; to never autosave a file,
-  turn `autosave.enabled` off for that file (resource scope).
+* "Disable for This File" lasts until the file is closed unless you choose to keep
+  the file off when it is opened again. That choice is kept in the file's own
+  metadata (`autosave.state`), so it reaches the database only when the file is
+  next saved (Binary Ninja then counts the file as changed), and it travels with
+  the database. **Enable for This File** removes it again. A database can use it
+  only to keep itself from being autosaved, never to turn autosaving on.
+* Earlier versions of Autosave let Binary Ninja copy some of its settings into
+  each file's database when the file was first opened. Such copies are ignored:
+  every setting is read from your user settings.
 * On Linux and macOS, a database is not backed up while one of Binary Ninja's
   transactions is changing it (the backup fails and the next one tries again),
   and the file descriptor Autosave keeps on it is closed only when the file is

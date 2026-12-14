@@ -21,8 +21,9 @@ from typing import Any, Callable
 
 import binaryninja as bn
 
-from .core.config import SETTING_FIELDS, USER_SCOPE_KEYS, AutosaveConfig, coerce_config
+from .core.config import SETTING_FIELDS, AutosaveConfig, coerce_config
 from .core.layout import ProjectLocation, backup_file_name, path_key
+from .core.view_state import STATE_KEY, ViewState, format_view_state, parse_view_state
 from .storage.session import SaveResult, ViewStatus
 
 __all__ = [
@@ -30,6 +31,7 @@ __all__ = [
     "LOGGER_NAME",
     "SETTINGS_PREFIX",
     "BinaryViewOps",
+    "ask_yes_no",
     "display_name",
     "install_ui_hooks",
     "is_busy",
@@ -37,6 +39,7 @@ __all__ = [
     "key_from_ui",
     "log_event",
     "modal_dialog_active",
+    "never_autosave",
     "notify_user",
     "open_file",
     "primary_view",
@@ -48,6 +51,7 @@ __all__ = [
     "run_on_main_thread",
     "save_settings",
     "session_key",
+    "set_never_autosave",
     "start_in_background",
     "ui_enabled",
     "uninstall_ui_hooks",
@@ -119,6 +123,20 @@ def show_message(level: str, message: str) -> None:
         return
     icon = getattr(bn.MessageBoxIcon, _ICONS.get(level, "InformationIcon"))
     bn.show_message_box(TITLE, message, bn.MessageBoxButtonSet.OKButtonSet, icon)
+
+
+def ask_yes_no(question: str) -> bool:
+    """Ask ``question`` in a Yes/No message box (call on the main thread); False
+    headless, when the box cannot be shown, or when the answer is not Yes."""
+    if not ui_enabled():
+        return False
+    try:
+        answer = bn.show_message_box(
+            TITLE, question, bn.MessageBoxButtonSet.YesNoButtonSet, bn.MessageBoxIcon.QuestionIcon
+        )
+        return answer == bn.MessageBoxButtonResult.YesButton
+    except Exception:
+        return False
 
 
 def notify_user(level: str, message: str) -> None:
@@ -199,36 +217,66 @@ def start_in_background(task: Callable[[], None], label: str, on_done: Callable[
 # ------------------------------------------------------------------ settings
 
 
-def read_settings(resource: Any = None) -> dict[str, Any]:
-    """Current values of the registered ``autosave.*`` settings.
+def read_settings() -> dict[str, Any]:
+    """Current values of the registered ``autosave.*`` settings, from the user's
+    settings only (see :data:`~.core.config.USER_SCOPE_KEYS`).
 
-    With a ``resource`` (a view), per-file and per-project values override the
-    user's settings, as everywhere in Binary Ninja, except for the settings in
-    :data:`~.core.config.USER_SCOPE_KEYS` (backup folder, naming and retention):
-    those are always read without the resource, so a value stored in a database or
-    a project from someone else is never used.
+    Every Autosave setting is registered to ignore Binary Ninja's project and
+    resource scopes, so Binary Ninja never copies them into a file's database, and
+    they are always read without a resource: a value a database or project already
+    carries (saved by an older version of Autosave, or crafted) is never used.
     """
     settings = bn.Settings()
     values: dict[str, Any] = {}
     for item in SETTING_FIELDS:
         key = SETTINGS_PREFIX + item.key
-        view = None if item.key in USER_SCOPE_KEYS else resource
         try:
             if not settings.contains(key):
                 continue
             if item.kind == "bool":
-                values[item.key] = settings.get_bool(key, view)
+                values[item.key] = settings.get_bool(key, None)
             elif item.kind == "int":
-                values[item.key] = settings.get_integer(key, view)
+                values[item.key] = settings.get_integer(key, None)
             else:
-                values[item.key] = settings.get_string(key, view)
+                values[item.key] = settings.get_string(key, None)
         except Exception:
             continue
     return values
 
 
-def read_config(resource: Any = None) -> tuple[AutosaveConfig, tuple[str, ...]]:
-    return coerce_config(read_settings(resource))
+def read_config() -> tuple[AutosaveConfig, tuple[str, ...]]:
+    """The user's Autosave settings; they apply to every file."""
+    return coerce_config(read_settings())
+
+
+# ------------------------------------------------------------ per-file state
+
+
+def _view_state(bv: Any) -> ViewState:
+    """What Autosave stored in ``bv``'s database; the default when nothing usable is there."""
+    try:
+        value = bv.query_metadata(STATE_KEY)
+    except Exception:  # KeyError when nothing is stored; anything else counts the same
+        return ViewState()
+    return parse_view_state(value)
+
+
+def never_autosave(bv: Any) -> bool:
+    """Whether Disable for This File was chosen for later openings of ``bv`` too."""
+    return _view_state(bv).never_autosave
+
+
+def set_never_autosave(bv: Any, never: bool) -> bool:
+    """Store (or remove) that choice in ``bv``'s metadata; it reaches the database
+    with the file's next save.  False when Binary Ninja refused it."""
+    try:
+        if never:
+            bv.store_metadata(STATE_KEY, format_view_state(ViewState(never_autosave=True)))
+        else:
+            bv.remove_metadata(STATE_KEY)
+    except Exception:
+        return False
+    return True
 
 
 def save_settings(trim_snapshots: bool) -> Any:
@@ -407,9 +455,8 @@ class BinaryViewOps:
     def probe(self) -> ViewStatus:
         return probe(self._bv)
 
-    def read_config(self) -> tuple[AutosaveConfig, tuple[str, ...]]:
-        """The settings for this file (its per-file and per-project values included)."""
-        return read_config(self._bv)
+    # No read_config(): every Autosave setting is the user's, so the service uses
+    # its user-wide configuration for every file.
 
     def save(
         self,

@@ -1,4 +1,4 @@
-"""bn_adapter: project files, save options, progress, per-file settings, messages,
+"""bn_adapter: project files, save options, progress, settings scopes, messages,
 background tasks, opening files and folders, and the save notification."""
 
 from __future__ import annotations
@@ -129,18 +129,23 @@ def test_create_database_never_overwrites_a_file_that_appeared_meanwhile(bn, tmp
 # ----------------------------------------------------------------- settings
 
 
-def test_per_file_settings_override_the_users(bn, tmp_path):
+def test_per_file_settings_never_override_the_users(bn, tmp_path):
+    """Even a setting registered without "ignore" (as Autosave 1.0.1 did): Binary Ninja copies it into
+    each file's resource scope when the file is first opened, but Autosave reads the user's value."""
     settings = bn.Settings()
     settings.register_group("autosave", "Autosave")
     properties = {"title": "x", "type": "number", "default": 300, "description": "x"}
     assert settings.register_setting("autosave.intervalSeconds", json.dumps(properties))
     one = bn.open_database(str(tmp_path / "one.bndb"))
     two = bn.open_database(str(tmp_path / "two.bndb"))
+    assert bn.Settings.resource_values[(two.file.session_id, "autosave.intervalSeconds")] == 300  # copied on open
     assert settings.set_integer("autosave.intervalSeconds", 900, one, bn.SettingsScope.SettingsResourceScope)
-    assert adapter.read_config(one)[0].interval == 900
-    assert adapter.read_config(two)[0].interval == 300
-    assert adapter.read_config()[0].interval == 300
-    assert adapter.BinaryViewOps(one).read_config()[0].interval == 900
+    assert settings.get_integer("autosave.intervalSeconds", one) == 900  # Binary Ninja would use it for the file
+    settings.set_integer("autosave.intervalSeconds", 600)  # the user's setting, changed after both were opened
+    assert settings.get_integer("autosave.intervalSeconds", two) == 300  # the copy shadows the change
+    assert adapter.read_config()[0].interval == 600  # Autosave follows the user, for every file
+    assert not hasattr(adapter.BinaryViewOps(one), "read_config")
+    assert not hasattr(adapter.BinaryViewOps(two), "read_config")
 
 
 # ----------------------------------------------------------------- messages
