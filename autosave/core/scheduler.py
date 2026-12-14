@@ -215,9 +215,12 @@ class AutosaveScheduler:
         return self._now
 
     def seconds_until_due(self, now: float) -> float | None:
-        if self._state is not State.WAITING or self._due is None:
+        # Read each field once: another thread may move the cycle on (setting
+        # ``_due`` to None) between two reads.
+        state, due = self._state, self._due
+        if state is not State.WAITING or due is None:
             return None
-        return max(0.0, self._due - _number(now, "now"))
+        return max(0.0, due - _number(now, "now"))
 
     # --------------------------------------------------------------- control
 

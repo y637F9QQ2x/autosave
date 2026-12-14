@@ -3,6 +3,9 @@ settings, backup requests, jobs and user-facing notifications."""
 
 from __future__ import annotations
 
+import os
+import sqlite3
+
 import pytest
 
 from autosave.core.config import AutosaveConfig
@@ -244,3 +247,114 @@ def test_a_job_is_a_plain_callable_for_simple_runners(database, clock, wall, fak
     job = Job(session, action)
     job()
     assert action is Action.SAVE and [event.kind for event in job.events] == ["saved", "backed_up"]
+
+
+def test_the_as_opened_backup_survives_a_new_session_of_the_open_file(database, clock, wall, fake_ops):
+    """Disable and Enable for This File, or Start Automatically off and on, start
+    a new session; the backup of the file as it was opened must stay protected."""
+    recorder = Recorder()
+    settings = {"config": AutosaveConfig(max_backups=2, keep_hourly=0, keep_daily=0)}
+    service = make_service(clock, wall, recorder, config=None, config_provider=lambda: (settings["config"], ()))
+    service.refresh_config(force=True)
+    ops = fake_ops(str(database))
+
+    def cycles(count):
+        for _ in range(count):
+            wall.advance(60)
+            service.request_save("a", ops)
+            service.run_once()
+
+    service.add("a", ops, origin=AUTO)
+    cycles(1)
+    baseline = service.status("a").baseline
+    assert baseline is not None and os.path.isfile(baseline)
+    service.remove("a", opt_out=True)  # Disable for This File
+    assert service.add("a", ops, origin=AUTO)  # Enable for This File
+    cycles(4)
+    assert os.path.isfile(baseline) and service.status("a").baseline == baseline
+    settings["config"] = AutosaveConfig(auto_start=False, max_backups=2, keep_hourly=0, keep_daily=0)
+    service.refresh_config(force=True)
+    service.run_once()
+    service.run_once()
+    assert not service.contains("a")  # Start Automatically turned off: the session ended
+    settings["config"] = AutosaveConfig(max_backups=2, keep_hourly=0, keep_daily=0)
+    service.refresh_config(force=True)
+    assert service.add("a", ops, origin=AUTO)
+    cycles(4)
+    assert os.path.isfile(baseline) and service.status("a").baseline == baseline
+    service.forget("a")  # the file was closed: a file opened anew gets its own baseline
+    assert service.add("a", ops)
+    cycles(1)
+    assert service.status("a").baseline not in (None, baseline)
+
+
+def _payload(path):
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return b"".join(row[0] for row in connection.execute("SELECT data FROM snapshot"))
+    finally:
+        connection.close()
+
+
+def test_a_save_made_while_autosave_was_off_is_backed_up_before_the_next_autosave(
+    database, clock, wall, fake_ops, database_file
+):
+    """Disable for This File, save the database by hand, Enable for This File: the
+    new session keeps the inherited as-opened backup as its baseline, and still
+    backs up the hand-saved state (newer than every backup) before overwriting it."""
+    recorder = Recorder()
+    service = make_service(clock, wall, recorder, config=AutosaveConfig())
+    ops = fake_ops(str(database))
+
+    def cycle():
+        wall.advance(60)
+        service.request_save("a", ops)
+        service.run_once()
+
+    service.add("a", ops, origin=AUTO)
+    cycle()
+    baseline = service.status("a").baseline
+    assert baseline is not None and os.path.isfile(baseline)
+    service.remove("a", opt_out=True)  # Disable for This File
+    wall.advance(30)
+    database.write_bytes(database_file(b"saved by hand"))
+    os.utime(database, (wall(), wall()))
+    assert service.add("a", ops, origin=AUTO)  # Enable for This File
+    cycle()
+    assert service.status("a").baseline == baseline and os.path.isfile(baseline)
+    folder = os.path.dirname(baseline)
+    kept = [os.path.join(folder, name) for name in os.listdir(folder)]
+    assert b"saved by hand" in [_payload(path) for path in kept]
+    assert _payload(database) != b"saved by hand"  # Autosave saved over it afterwards
+    assert len(recorder.messages("before its first autosave")) == 1  # only the original as-opened backup
+
+
+def test_an_inherited_baseline_that_is_gone_is_not_reported(database, clock, wall, fake_ops, monkeypatch):
+    """When the inherited as-opened backup was deleted and backing up again fails,
+    the status names no baseline (it would name a missing file)."""
+    from autosave.storage import session as session_module
+
+    recorder = Recorder()
+    service = make_service(clock, wall, recorder, config=AutosaveConfig())
+    ops = fake_ops(str(database))
+    service.add("a", ops, origin=AUTO)
+    wall.advance(60)
+    service.request_save("a", ops)
+    service.run_once()
+    baseline = service.status("a").baseline
+    assert baseline is not None
+    service.remove("a", opt_out=True)
+    os.unlink(baseline)
+    wall.advance(30)
+    os.utime(database, (wall(), wall()))
+
+    def broken(*args, **kwargs):
+        raise OSError("the backup folder is read-only")
+
+    monkeypatch.setattr(session_module, "rotate_backup", broken)
+    assert service.add("a", ops, origin=AUTO)
+    wall.advance(60)
+    service.request_save("a", ops)
+    service.run_once()
+    assert service.status("a").baseline is None
+    assert recorder.messages("could not back up sample.exe.bndb before its first autosave")

@@ -258,6 +258,7 @@ class AutosaveSession:
         wall_clock: Callable[[], float] = time.time,
         path_exists: Callable[[str], bool] = os.path.lexists,
         utc_offset: Callable[[float], int] = _local_offset,
+        baseline: str | None = None,
     ) -> None:
         if not isinstance(config, AutosaveConfig):
             raise TypeError("config must be an AutosaveConfig")
@@ -294,7 +295,10 @@ class AutosaveSession:
         self._backups = 0
         self._backup_failures = 0
         self._backup_state: tuple[str, str] | None = None
-        self._baseline: str | None = None
+        # ``baseline``: the as-opened backup an earlier session of the same open
+        # file made (or found). It stays the baseline (protected from pruning)
+        # when the first save finds it among this file's backups.
+        self._baseline: str | None = str(baseline) if baseline else None
         self._baseline_checked = False
         self._external_pending = False
         self._signature_path: str | None = None
@@ -320,6 +324,11 @@ class AutosaveSession:
     @property
     def ops(self) -> ViewOps:
         return self._ops
+
+    @property
+    def baseline(self) -> str | None:
+        """The backup of the database as it was before the first autosave, if known."""
+        return self._baseline
 
     @property
     def automatic(self) -> bool:
@@ -846,6 +855,10 @@ class AutosaveSession:
         """Back up the database as it is before Autosave first writes to it."""
         config = self._config
         try:
+            # An as-opened backup inherited from an earlier session of this open
+            # file that is gone is no longer the baseline (nor reported as one).
+            if self._baseline is not None and not self._path_exists(self._baseline):
+                self._baseline = None
             location = backup_location(database_path, config, backup_name=self._backup_name, project=self._project)
             if location is None:
                 raise AutosaveError(f"{database_path} is not a usable path")
@@ -857,17 +870,28 @@ class AutosaveSession:
             try:
                 existing = list_backups(location.directory, location.name, config.naming)
             except RotationError:
-                existing = []
+                existing = None
+            # The inherited baseline stays the baseline (protected from pruning) when
+            # it is one of this file's backups (or the folder cannot be listed).
+            inherited = self._baseline is not None and (
+                existing is None or any(backup.path == self._baseline for backup in existing)
+            )
+            if not inherited:
+                self._baseline = None
             # A backup named far in the future (made while the clock was wrong) says
             # nothing about when it was made: only plausible names count.
             latest = self._wall_clock() + CLOCK_SKEW_TOLERANCE
-            plausible = [backup for backup in existing if backup.timestamp <= latest]
+            plausible = [backup for backup in existing or () if backup.timestamp <= latest]
             if plausible and plausible[-1].timestamp >= changed_at:
-                self._baseline = plausible[-1].path  # already backed up since its last change
+                if not inherited:
+                    self._baseline = plausible[-1].path  # already backed up since its last change
                 return
             if self._progress.cancelled:
                 raise BackupCancelled("the backup was cancelled")
-            self._make_backup(events, database_path, "baseline")
+            # The database changed since its newest backup (it may have been saved
+            # while Autosave was off for it): back it up before Autosave writes to
+            # it.  With an inherited baseline this is an ordinary backup.
+            self._make_backup(events, database_path, "save" if inherited else "baseline")
         except BackupCancelled:
             events.append(
                 SessionEvent("info", "backup_cancelled", f"Autosave skipped backing up {self._name}: cancelled.")

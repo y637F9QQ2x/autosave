@@ -301,10 +301,15 @@ def check_database(
     not reported as damage.  ``cancelled`` is asked every
     :data:`CANCEL_POLL_STEPS` SQLite instructions while the check runs; when it
     says so, the check stops with :class:`BackupCancelled`.
+
+    ``integrity_check`` evaluates the expressions an index or a generated column
+    stores in the file's own schema, so a crafted database could make every
+    thorough check allocate gigabytes and run for minutes.  When the schema has
+    an expression or partial index or a generated column (or cannot be
+    inspected), the thorough check falls back to ``quick_check``.
     """
     if sqlite3 is None:  # pragma: no cover - a Python built without SQLite
         return None
-    statement = "PRAGMA integrity_check(3)" if thorough else "PRAGMA quick_check(3)"
 
     def stop() -> bool:
         try:
@@ -319,6 +324,9 @@ def check_database(
     try:
         if cancelled is not None:
             connection.set_progress_handler(lambda: 1 if stop() else 0, CANCEL_POLL_STEPS)
+        if thorough and _evaluates_schema(connection, stop):
+            thorough = False
+        statement = "PRAGMA integrity_check(3)" if thorough else "PRAGMA quick_check(3)"
         rows = connection.execute(statement).fetchall()
     except sqlite3.Error as exc:
         if stop():  # SQLite reports the interruption as an error
@@ -334,6 +342,29 @@ def check_database(
         return None
     shown = "; ".join(messages[:MAX_REPORTED_PROBLEMS]) or "no result"
     return f"SQLite found damage: {shown}"
+
+
+# Schema features whose expressions ``integrity_check`` evaluates row by row.
+_EVALUATED_SCHEMA = (
+    "SELECT 1 FROM sqlite_master AS s, pragma_index_list(s.name) AS i "
+    "WHERE s.type = 'table' AND i.partial LIMIT 1",
+    "SELECT 1 FROM sqlite_master AS s, pragma_index_list(s.name) AS i, pragma_index_xinfo(i.name) AS x "
+    "WHERE s.type = 'table' AND x.cid = -2 LIMIT 1",
+    "SELECT 1 FROM sqlite_master AS s, pragma_table_xinfo(s.name) AS c "
+    "WHERE s.type = 'table' AND c.hidden IN (2, 3) LIMIT 1",
+)
+
+
+def _evaluates_schema(connection: sqlite3.Connection, stop: Callable[[], bool]) -> bool:
+    """Whether the schema has an expression or partial index or a generated
+    column, read without evaluating any of them.  A schema that cannot be
+    inspected (an older SQLite, an unknown virtual table module) counts as one."""
+    try:
+        return any(connection.execute(query).fetchone() is not None for query in _EVALUATED_SCHEMA)
+    except sqlite3.Error as exc:
+        if stop():
+            raise BackupCancelled("the backup was cancelled") from exc
+        return True
 
 
 def verify_backup(

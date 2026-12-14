@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import functools
 import json
 import os
@@ -311,6 +312,57 @@ def _newest_first(location: BackupLocation, config: AutosaveConfig) -> list[Back
     return list(reversed(list_backups(location.directory, location.name, config.naming)))
 
 
+def _then_on_main_thread(title: str, label: str, gather: Callable[[], Any], show: Callable[[Any], None]) -> None:
+    """Run ``gather`` in a background task, then ``show`` its result on the main
+    thread.  ``gather`` reads backup folders, which can block for a long time (a
+    network folder that stopped answering); the user interface must not wait for
+    it.  The task can be cancelled (its result is then thrown away).  Failures are
+    logged like a command's."""
+    task = _Gather(gather)
+
+    def follow() -> None:
+        try:
+            if task.cancelled:
+                adapter.log_event("info", f"Autosave {title} was cancelled.")
+            elif task.error is not None:
+                adapter.log_event("error", f"Autosave {title} failed:\n{task.error}")
+            else:
+                show(task.value)
+        except Exception:
+            adapter.log_event("error", f"Autosave {title} failed:\n{traceback.format_exc()}")
+
+    adapter.start_in_background(task, label, lambda: bn.execute_on_main_thread(follow))
+
+
+class _Gather:
+    """Reads backup folders in a background task the user can cancel."""
+
+    cancellable = True
+
+    def __init__(self, gather: Callable[[], Any]) -> None:
+        self._gather = gather
+        self._progress: Any = None
+        self.value: Any = None
+        self.error: str | None = None
+
+    def bind(self, progress: Any) -> None:
+        """Called by the background task with its progress text and Cancel button."""
+        self._progress = progress
+
+    @property
+    def cancelled(self) -> bool:
+        progress = self._progress
+        return progress is not None and bool(progress.cancelled)
+
+    def __call__(self) -> None:
+        if self.cancelled:
+            return
+        try:
+            self.value = self._gather()
+        except Exception:
+            self.error = traceback.format_exc()
+
+
 # ------------------------------------------------------------------- commands
 
 
@@ -393,13 +445,17 @@ def open_backup_folder(bv: Any) -> None:
     if location is None:
         adapter.show_message("info", f"{name} has no database yet, so there are no backups of it.")
         return
-    if not os.path.isdir(location.directory):
-        adapter.show_message(
-            "info", f"There are no backups of {name} yet. They will be kept in:\n\n{location.directory}"
-        )
-        return
-    if not adapter.reveal_folder(location.directory):
-        adapter.show_message("info", f"The backups of {name} are in:\n\n{location.directory}")
+    directory = location.directory
+
+    def show(exists: bool) -> None:
+        if not exists:
+            adapter.show_message("info", f"There are no backups of {name} yet. They will be kept in:\n\n{directory}")
+        elif not adapter.reveal_folder(directory):
+            adapter.show_message("info", f"The backups of {name} are in:\n\n{directory}")
+
+    _then_on_main_thread(
+        "Open Backup Folder", f"Autosave: looking for the backups of {name}", lambda: os.path.isdir(directory), show
+    )
 
 
 def _restore_name(location: BackupLocation, backup: BackupInfo, in_project: bool) -> str:
@@ -451,11 +507,19 @@ def _backup_choices(backups: list[BackupInfo], now: float, baseline: str | None)
         if backup.path == baseline:
             label += ", as opened (before the first autosave)"
         labels.append(label)
-    counts = {label: labels.count(label) for label in labels}
+    counts = collections.Counter(labels)
+    # Binary Ninja encodes every choice as Latin-1 ('charmap'), so characters
+    # outside it (a database named in CJK or Cyrillic, say) become '?'. The
+    # timestamp in the file name still tells the backups apart.
     return [
-        f"{label} - {os.path.basename(backup.path)}" if counts[label] > 1 else label
+        _latin1(f"{label} - {os.path.basename(backup.path)}") if counts[label] > 1 else _latin1(label)
         for label, backup in zip(labels, backups)
     ]
+
+
+def _latin1(text: str) -> str:
+    """``text`` with every character Latin-1 cannot encode replaced by '?'."""
+    return text.encode("latin-1", "replace").decode("latin-1")
 
 
 @_command("Restore a Backup")
@@ -465,7 +529,16 @@ def restore_backup(bv: Any) -> None:
     if location is None:
         adapter.show_message("info", f"{name} has no database yet, so there are no backups of it.")
         return
-    backups = _newest_first(location, config)
+    _then_on_main_thread(
+        "Restore a Backup",
+        f"Autosave: listing the backups of {name}",
+        lambda: _newest_first(location, config),
+        lambda backups: _offer_backups(key, name, location, in_project, backups),
+    )
+
+
+def _offer_backups(key: Any, name: str, location: BackupLocation, in_project: bool, backups: list[BackupInfo]) -> None:
+    """Restore a Backup, on the main thread once the backups are listed."""
     if not backups:
         adapter.show_message("info", f"No backups of {name} were found in:\n\n{location.directory}")
         return
@@ -481,7 +554,8 @@ def restore_backup(bv: Any) -> None:
     if not target:
         return
     target = str(target)
-    if not target.lower().endswith(".bndb"):
+    added_extension = not target.lower().endswith(".bndb")
+    if added_extension:
         target += ".bndb"
     # Never replace a database that is open (this one, or another file Autosave
     # handles: on Linux and macOS Binary Ninja would go on writing the replaced
@@ -497,6 +571,17 @@ def restore_backup(bv: Any) -> None:
             "backup itself. The database stays as it is; restore again and choose another name.",
         )
         return
+    # The save dialog only confirmed replacing the name as typed; a file with the
+    # extension added is another file, so ask before replacing it (headless,
+    # nobody can answer, and it is kept).
+    if added_extension and os.path.lexists(target):
+        if not adapter.ask_yes_no(f"{target} already exists. Replace it with the restored copy?"):
+            adapter.log_event(
+                "info",
+                f"Autosave did not restore the backup of {name}: {target} already exists and was kept. "
+                "Restore again and choose another name.",
+            )
+            return
     outcome: dict[str, Any] = {}
     job = _RestoreJob(chosen.path, target, name, outcome)
 
@@ -609,7 +694,6 @@ def _why_not_autosaved(autosave: AutosaveService, view: Any, key: int) -> str:
 def show_status(bv: Any) -> None:
     autosave = service()
     config = autosave.refresh_config(force=True)
-    statuses = autosave.statuses(inventory=True)
     others: list[tuple[str, str]] = []
     try:
         view, key, name = _target(bv)
@@ -617,14 +701,20 @@ def show_status(bv: Any) -> None:
         view = None
     if view is not None and not autosave.contains(key):
         others.append((name, _why_not_autosaved(autosave, view, key)))
-    options = {
-        "interval": config.interval,
-        "now": autosave.wall_time(),
-        "notes": _status_notes(autosave, config),
-        "others": others,
-        "history": config.history_description,
-    }
-    bn.show_markdown_report("Autosave Status", render_markdown(statuses, **options), render_text(statuses, **options))
+
+    def show(statuses: Any) -> None:
+        options = {
+            "interval": config.interval,
+            "now": autosave.wall_time(),
+            "notes": _status_notes(autosave, config),
+            "others": others,
+            "history": config.history_description,
+        }
+        bn.show_markdown_report("Autosave Status", render_markdown(statuses, **options), render_text(statuses, **options))
+
+    _then_on_main_thread(
+        "Show Status", "Autosave: reading the backup folders", lambda: autosave.statuses(inventory=True), show
+    )
 
 
 @_guard

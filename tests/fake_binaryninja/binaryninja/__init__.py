@@ -488,8 +488,9 @@ class BackgroundTaskThread(BackgroundTask):
     """``start()`` runs ``run()`` synchronously so tests stay deterministic."""
 
     started: list[BackgroundTaskThread] = []
-    cancel_on_start = False
-    """Test hook: tasks that can be cancelled are cancelled as soon as they start."""
+    cancel_on_start: bool | str = False
+    """Test hook: tasks that can be cancelled are cancelled as soon as they start
+    (when a string, only those whose initial progress text starts with it)."""
 
     def __init__(self, initial_progress_text: str = "", can_cancel: bool = False) -> None:
         BackgroundTask.__init__(self, initial_progress_text, can_cancel)
@@ -500,7 +501,8 @@ class BackgroundTaskThread(BackgroundTask):
 
     def start(self) -> None:
         BackgroundTaskThread.started.append(self)
-        if BackgroundTaskThread.cancel_on_start and self.can_cancel:
+        hook = BackgroundTaskThread.cancel_on_start
+        if hook and self.can_cancel and (not isinstance(hook, str) or self.progress_history[0].startswith(hook)):
             self.cancel()
         try:
             self.run()

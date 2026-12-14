@@ -224,6 +224,58 @@ def test_check_database(tmp_path):
     assert check_database("a\x00b").startswith("SQLite cannot open it")
 
 
+def _checks_run(monkeypatch, path, **kwargs):
+    """Run a thorough check of ``path``; return the check pragmas SQLite was given."""
+    real_connect = sqlite3.connect
+    statements = []
+
+    class Recording(sqlite3.Connection):
+        def execute(self, sql, *args):
+            statements.append(sql)
+            return super().execute(sql, *args)
+
+    def connect(*args, **kw):
+        kw["factory"] = Recording
+        return real_connect(*args, **kw)
+
+    monkeypatch.setattr(sqlite_backup.sqlite3, "connect", connect)
+    result = check_database(str(path), thorough=True, **kwargs)
+    monkeypatch.setattr(sqlite_backup.sqlite3, "connect", real_connect)
+    return result, [sql for sql in statements if sql.startswith("PRAGMA")]
+
+
+@pytest.mark.parametrize("schema", [
+    "CREATE TABLE extra(x); CREATE INDEX ei ON extra(length(hex(zeroblob(1000 + x))))",
+    "CREATE TABLE extra(x); CREATE INDEX pi ON extra(x) WHERE length(hex(zeroblob(1000 + x))) > 0",
+    "CREATE TABLE extra(x, y AS (length(hex(zeroblob(1000 + x)))))",
+])
+def test_a_thorough_check_never_evaluates_the_files_own_schema_expressions(tmp_path, monkeypatch, schema):
+    """integrity_check evaluates index and generated-column expressions stored in
+    the copy (a crafted .bndb could make each one allocate a gigabyte); such a
+    schema is checked with quick_check instead."""
+    crafted = tmp_path / "crafted.bndb"
+    connection = make_database(crafted)
+    connection.executescript(schema)
+    connection.executemany("INSERT INTO extra(x) VALUES (?)", [(index,) for index in range(5)])
+    connection.commit()
+    connection.close()
+    assert _checks_run(monkeypatch, crafted) == (None, ["PRAGMA quick_check(3)"])
+    plain = tmp_path / "plain.bndb"
+    connection = make_database(plain)
+    connection.executescript("CREATE TABLE extra(x); CREATE INDEX ei ON extra(x)")
+    connection.close()
+    assert _checks_run(monkeypatch, plain) == (None, ["PRAGMA integrity_check(3)"])
+
+
+def test_a_schema_that_cannot_be_inspected_gets_the_quick_check(tmp_path, monkeypatch):
+    good = tmp_path / "good.bndb"
+    make_database(good).close()
+    monkeypatch.setattr(sqlite_backup, "_EVALUATED_SCHEMA", ("SELECT * FROM no_such_table",))
+    assert _checks_run(monkeypatch, good) == (None, ["PRAGMA quick_check(3)"])
+    with pytest.raises(BackupCancelled):
+        _checks_run(monkeypatch, good, cancelled=lambda: True)
+
+
 def test_a_long_check_can_be_cancelled(tmp_path):
     """Checking a large copy can take minutes; Cancel stops it without calling the copy damaged."""
     large = tmp_path / "large.bndb"

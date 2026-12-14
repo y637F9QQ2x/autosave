@@ -125,6 +125,9 @@ class AutosaveService:
         self._paused = False
         self._adopting = False
         self._opted_out: set[Hashable] = set()
+        self._baselines: dict[Hashable, str] = {}
+        """The as-opened backup of each open file whose session ended, so that a
+        later session of the same file keeps it protected (until :meth:`forget`)."""
         if config_provider is not None:
             self.refresh_config(force=True)
 
@@ -207,7 +210,13 @@ class AutosaveService:
 
     # ---------------------------------------------------------------- sessions
 
-    def _new_session(self, ops: ViewOps, name: str, automatic: bool, origin: str) -> AutosaveSession:
+    def _new_session(
+        self, key: Hashable, ops: ViewOps, name: str, automatic: bool, origin: str, previous: AutosaveSession | None
+    ) -> AutosaveSession:
+        """A session for ``key`` (call with the lock held); it inherits the baseline
+        backup of ``previous`` or of an earlier session of the same open file."""
+        kept = self._baselines.pop(key, None)
+        baseline = previous.baseline if previous is not None and previous.baseline else kept
         session = AutosaveSession(
             ops,
             self._config,
@@ -217,6 +226,7 @@ class AutosaveService:
             clock=self._clock,
             wall_clock=self._wall_clock,
             path_exists=self._path_exists,
+            baseline=baseline,
         )
         session.held = self._paused
         return session
@@ -248,7 +258,7 @@ class AutosaveService:
             else:
                 if existing is not None:
                     existing.release_files()  # a finished session is replaced
-                self._sessions[key] = self._new_session(ops, name, automatic, origin)
+                self._sessions[key] = self._new_session(key, ops, name, automatic, origin, existing)
         self._kick()
         return True
 
@@ -262,6 +272,8 @@ class AutosaveService:
             session = self._sessions.pop(key, None)
             if opt_out:
                 self._opted_out.add(key)
+            if session is not None and session.baseline:
+                self._baselines[key] = session.baseline
         if session is None:
             return False
         session.stop()
@@ -272,6 +284,7 @@ class AutosaveService:
         with self._lock:
             session = self._sessions.pop(key, None)
             self._opted_out.discard(key)
+            self._baselines.pop(key, None)
         if session is not None:
             session.stop()
 
@@ -308,6 +321,7 @@ class AutosaveService:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            self._baselines.clear()
         for session in sessions:
             session.stop()
 
@@ -372,7 +386,7 @@ class AutosaveService:
                     return False
                 if session is not None:
                     session.release_files()  # a finished session is replaced
-                session = self._new_session(ops, name, False, USER)
+                session = self._new_session(key, ops, name, False, USER, session)
                 self._sessions[key] = session
             session.resume()
             session.request_save()
@@ -470,8 +484,10 @@ class AutosaveService:
     def _sweep(self) -> None:
         with self._lock:
             finished = [(key, session) for key, session in self._sessions.items() if session.finished]
-            for key, _ in finished:
+            for key, session in finished:
                 del self._sessions[key]
+                if session.baseline:
+                    self._baselines[key] = session.baseline
         for _, session in finished:
             session.release_files()
 

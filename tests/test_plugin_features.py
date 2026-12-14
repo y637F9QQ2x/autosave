@@ -409,8 +409,11 @@ def test_restore_a_backup_can_be_abandoned_at_every_step(bn, ui, load_plugin, cl
     run(bn, "Restore a Backup...", db_view)  # the file name is cancelled
     bn.queue_answers("get_choice_input", 7)
     run(bn, "Restore a Backup...", db_view)  # an index that does not exist
-    assert len(bn.message_boxes) == boxes and bn.BackgroundTaskThread.started[-1].progress_history[0].startswith(
-        "Autosave: saving")
+    # Only the listing of the backups ran (in the background) since the save.
+    started = [task.progress_history[0] for task in bn.BackgroundTaskThread.started]
+    assert len(bn.message_boxes) == boxes and [text for text in started if not text.startswith("Autosave: listing")][
+        -1].startswith("Autosave: saving")
+    assert started[-3:] == ["Autosave: listing the backups of sample.exe.bndb"] * 3
     bn.queue_answers("get_choice_input", 0)
     bn.queue_answers("get_save_filename_input", db_view.file.filename)
     run(bn, "Restore a Backup...", db_view)
@@ -548,7 +551,8 @@ def test_restoring_shows_progress_and_can_be_cancelled(bn, ui, load_plugin, cloc
     assert "Autosave: restoring a backup of sample.exe.bndb (100%)" in task.progress_history
     assert target.is_file()
     # Cancel: nothing is written, no temporary file is left, and it is not reported as an error.
-    bn.BackgroundTaskThread.cancel_on_start = True
+    # (Only the restore is cancelled: listing the backups is a cancellable task too.)
+    bn.BackgroundTaskThread.cancel_on_start = "Autosave: restoring"
     cancelled = tmp_path / "cancelled.bndb"
     _restore_to(bn, db_view, cancelled)
     assert len(_restore_tasks(bn)) == 2 and _restore_tasks(bn)[-1].cancelled
@@ -578,3 +582,123 @@ def test_the_baseline_is_marked_in_the_restore_list(bn, ui, load_plugin, clock, 
     newest, baseline = bn.interaction_calls[-1][1][2]
     assert baseline.endswith(", as opened (before the first autosave)")
     assert " - " not in newest and " - " not in baseline  # now distinguishable without file names
+
+
+def test_restoring_asks_before_replacing_the_file_the_added_extension_names(bn, ui, load_plugin, clock, wall, db_view, tmp_path):
+    """The save dialog only confirmed the name as typed ('analysis'); the copy goes
+    to 'analysis.bndb', which may be another database: it is never silently replaced."""
+    plugin = load_plugin()
+    _backed_up(bn, plugin, clock, wall, db_view)
+    other = tmp_path / "analysis.bndb"
+    other.write_bytes(b"another database")
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    _restore_to(bn, db_view, tmp_path / "analysis")
+    assert other.read_bytes() == b"another database" and not _restore_tasks(bn)
+    assert bn.message_boxes[-1]["text"] == f"{other} already exists. Replace it with the restored copy?"
+    assert bn.logs("info", f"{other} already exists and was kept")
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton, bn.MessageBoxButtonResult.NoButton)
+    _restore_to(bn, db_view, tmp_path / "analysis")
+    assert other.read_bytes() != b"another database" and len(_restore_tasks(bn)) == 1
+    # A name that is refused anyway (the open database) is refused without asking first.
+    boxes = len(bn.message_boxes)
+    _restore_to(bn, db_view, tmp_path / "sample.exe")
+    assert len(bn.message_boxes) == boxes + 1 and REFUSED in bn.message_boxes[-1]["text"]
+    assert len(_restore_tasks(bn)) == 1
+
+
+def test_restoring_headless_keeps_the_file_the_added_extension_names(bn, load_plugin, clock, wall, db_view, tmp_path):
+    """Headless, nobody can confirm replacing it: the file is kept and the log says why."""
+    plugin = load_plugin()
+    _backed_up(bn, plugin, clock, wall, db_view)
+    other = tmp_path / "analysis.bndb"
+    other.write_bytes(b"another database")
+    bn.set_ui_enabled(False)
+    _restore_to(bn, db_view, tmp_path / "analysis")
+    assert other.read_bytes() == b"another database" and not _restore_tasks(bn)
+    assert bn.logs("info", f"Autosave did not restore the backup of sample.exe.bndb: {other} already exists")
+
+
+def test_listing_the_backups_can_be_cancelled(bn, ui, load_plugin, clock, wall, db_view):
+    """The folder listing runs in a task with a Cancel button; once cancelled, its
+    result is thrown away and nothing more is shown."""
+    plugin = load_plugin()
+    _backed_up(bn, plugin, clock, wall, db_view)
+    bn.BackgroundTaskThread.cancel_on_start = True
+    boxes, reports = len(bn.message_boxes), len(bn.reports)
+    for command in ("Restore a Backup...", "Show Status", "Open Backup Folder"):
+        run(bn, command, db_view)
+    listings = bn.BackgroundTaskThread.started[-3:]
+    assert all(task.can_cancel and task.cancelled and task.finished for task in listings)
+    assert len(bn.message_boxes) == boxes and len(bn.reports) == reports
+    assert not [call for call in bn.interaction_calls if call[0] == "get_choice_input"]
+    for title in ("Restore a Backup", "Show Status", "Open Backup Folder"):
+        assert bn.logs("info", f"Autosave {title} was cancelled.")
+    assert not bn.logs("error", "failed")
+
+
+def test_backup_choices_can_be_shown_for_any_database_name(load_plugin):
+    """Binary Ninja encodes each choice as Latin-1; backups told apart by their file
+    name must still be offered when the database name is outside Latin-1."""
+    plugin = load_plugin()
+    folder = os.path.join("x", "解析.bndb.backups")
+    backups = [
+        plugin.BackupInfo(os.path.join(folder, "解析.20270115T080000.001Z.bndb"), 8192, 1_800_000_000.4),
+        plugin.BackupInfo(os.path.join(folder, "解析.20270115T080000.000Z.bndb"), 8192, 1_800_000_000.2),
+    ]
+    choices = plugin._backup_choices(backups, 1_800_000_060.0, None)
+    for choice in choices:
+        choice.encode("charmap")  # what get_choice_input does
+    assert len(set(choices)) == 2 and choices[0].endswith(" - ??.20270115T080000.001Z.bndb")
+
+
+def test_backup_choices_for_thousands_of_backups_are_quick(load_plugin):
+    """The list is built on the UI thread: it must not take quadratic time."""
+    import time
+
+    plugin = load_plugin()
+    backups = [plugin.BackupInfo(f"/b/x.{index}.bndb", 1, 1_800_000_000.0 - index) for index in range(40_000)]
+    started = time.perf_counter()
+    choices = plugin._backup_choices(backups, 1_800_000_000.0, None)
+    assert len(choices) == 40_000 and time.perf_counter() - started < 5.0
+
+
+def test_backup_folders_are_read_off_the_ui_thread(bn, ui, load_plugin, clock, wall, db_view, tmp_path, monkeypatch):
+    """A backup folder on a network share that stopped answering can block for a
+    long time: Show Status, Restore a Backup and Open Backup Folder read the
+    folders in a background task, never on the user interface's thread."""
+    plugin = load_plugin()
+    service = controlled(plugin, clock, wall)
+    run(bn, "Enable for This File", db_view)
+    run(bn, "Save and Back Up Now", db_view)
+    service.run_once()
+    assert service.statuses()
+    reads = []
+    real_scandir, real_isdir = os.scandir, os.path.isdir
+
+    def in_task():
+        started = bn.BackgroundTaskThread.started
+        return bool(started) and not started[-1].finished
+
+    def scandir(*args, **kwargs):
+        reads.append(in_task())
+        return real_scandir(*args, **kwargs)
+
+    def isdir(path):
+        reads.append(in_task())
+        return real_isdir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(os.path, "isdir", isdir)
+    for command in ("Show Status", "Restore a Backup...", "Open Backup Folder"):
+        reads.clear()
+        run(bn, command, db_view)
+        assert reads and all(reads), command
+    assert bn.reports[-1]["title"] == "Autosave Status"
+    monkeypatch.setattr(plugin, "list_backups", lambda *args: (_ for _ in ()).throw(OSError("unreachable")))
+    run(bn, "Restore a Backup...", db_view)
+    assert bn.logs("error", "Autosave Restore a Backup failed")
+    monkeypatch.setattr(plugin, "list_backups", lambda *args: [])
+    monkeypatch.setattr(plugin, "_offer_backups", lambda *args: (_ for _ in ()).throw(RuntimeError("x")))
+    count = len(bn.logs("error", "Autosave Restore a Backup failed"))
+    run(bn, "Restore a Backup...", db_view)
+    assert len(bn.logs("error", "Autosave Restore a Backup failed")) == count + 1

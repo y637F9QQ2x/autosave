@@ -36,6 +36,29 @@ def test_initial_state():
     assert scheduler.seconds_until_due(0.0) is None
 
 
+def test_seconds_until_due_reads_the_due_time_once():
+    """Another thread may end the cycle (setting the due time to None) between
+    two reads of it; the answer must come from one consistent read."""
+
+    class Racing(AutosaveScheduler):
+        reads = 0
+
+        @property
+        def _due(self):
+            Racing.reads += 1
+            return 400.0 if Racing.reads == 1 else None
+
+        @_due.setter
+        def _due(self, value):
+            pass
+
+    scheduler = make()
+    scheduler.tick(100.0, True, False)
+    assert scheduler.state is State.WAITING
+    scheduler.__class__ = Racing
+    assert scheduler.seconds_until_due(150.0) == 250.0
+
+
 def test_idle_detection_never_saves_without_changes():
     scheduler = AutosaveScheduler()
     for second in range(0, 7 * 24 * 3600, 37):
