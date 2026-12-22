@@ -71,7 +71,7 @@ def test_metadata_version(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.3" == __version__
+    assert version == "1.0.4" == __version__
 
 
 def test_types(manifest):
@@ -263,7 +263,16 @@ def test_ci_runs_the_full_matrix_and_release_uses_the_vector35_action():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "coverage run", "coverage report"):
         assert needle in ci, needle
+    assert "macos" not in ci.lower()  # the matrix is ubuntu and windows only
     assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))
+
+
+def test_readme_names_only_the_ci_platforms_that_run():
+    readme = " ".join(_read("README.md").split())
+    claims = re.findall(r"CI runs the suite on (.*?)\.(?:\s|$)", readme)
+    assert claims == ["Linux and Windows with Python 3.10 through 3.13"]
+    assert "macos" not in claims[0].lower()
+    assert "`AUTOSAVE_PERF`" in readme  # the opt-in time budgets are documented
 
 
 def test_readme_states_the_lock_limits_the_code_uses():

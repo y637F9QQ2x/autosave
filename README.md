@@ -335,12 +335,12 @@ module, including write-ahead-log databases, damaged copies, databases another
 connection keeps locked, and the lock-free copy used on Linux and macOS (which
 runs on every platform in the tests). The core modules have seeded fuzz tests,
 and the core and storage modules together have more than 90% line and branch
-coverage. CI runs the suite on Linux, Windows and macOS with Python 3.10 through
-3.13.
+coverage. CI runs the suite on Linux and Windows with Python 3.10 through 3.13.
 
 | Environment variable | Effect |
 | --- | --- |
 | `BN_API_PATH` | The `python` folder of a Binary Ninja installation. When it is set, or an installation is found in a usual place, `tests/test_api_conformance.py` checks the stand-in's signatures, enum values and user-interface names against the installed API; otherwise those tests are skipped. |
+| `AUTOSAVE_PERF` | When set, the tests that time their work also check it against a time budget. By default they check only the results, since shared CI machines are slower. |
 
 ## License
 

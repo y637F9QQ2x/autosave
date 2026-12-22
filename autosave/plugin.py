@@ -204,6 +204,8 @@ _SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
 )
 SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = tuple((key, _user_only(properties)) for key, properties in _SETTINGS)
 """``(key, properties)`` of every setting as registered: all of them user settings only."""
+_DATABASE_FILTER = "Binary Ninja Database (*.bndb);;All Files (*)"
+"""Name filter of the save dialog for a restored copy (a Qt file-dialog filter)."""
 
 _REGISTERED = False
 _SERVICE: AutosaveService | None = None
@@ -548,7 +550,9 @@ def _offer_backups(key: Any, name: str, location: BackupLocation, in_project: bo
     if index is None or not 0 <= int(index) < len(backups):
         return
     chosen = backups[int(index)]
-    target = bn.get_save_filename_input("Save the restored copy as", "bndb", _restore_name(location, chosen, in_project))
+    target = bn.get_save_filename_input(
+        "Save the restored copy as", _DATABASE_FILTER, _restore_name(location, chosen, in_project)
+    )
     if isinstance(target, bytes):
         target = target.decode("utf-8", "replace")
     if not target:

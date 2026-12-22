@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass
 from typing import Callable
 
-from .naming import truncate_utf8, utf8_length
+from .naming import _reserved_start, truncate_utf8, utf8_length
 
 __all__ = [
     "BACKUP_DIR_SUFFIX",
@@ -80,10 +80,21 @@ class ProjectLocation:
 
 
 def safe_component(text: str) -> str:
-    """``text`` when it is a short, portable folder name (like a UUID), else its :func:`path_key`."""
+    """``text`` when it is a short, portable folder name (like a UUID), else its :func:`path_key`.
+
+    A Windows device name (``CON``, ``nul.x``, ``COM1``) or a name ending with a
+    dot (Windows drops it, so ``abc.`` would share the folder of ``abc``) is not
+    portable either.
+    """
     if not isinstance(text, str):
         raise TypeError("text must be a str")
-    if 0 < len(text) <= _MAX_ID_LENGTH and not text.startswith(".") and set(text) <= _SAFE_CHARS:
+    if (
+        0 < len(text) <= _MAX_ID_LENGTH
+        and not text.startswith(".")
+        and not text.endswith(".")
+        and set(text) <= _SAFE_CHARS
+        and _reserved_start(text) is None
+    ):
         return text
     return path_key(text)
 

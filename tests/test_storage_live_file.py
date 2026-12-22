@@ -237,6 +237,60 @@ def test_a_failure_right_after_opening_closes_the_descriptor(data_file, monkeypa
     live.close()
 
 
+def test_opening_does_its_file_io_outside_the_lock_close_takes(data_file, monkeypatch):
+    """close() runs on the main thread: it must never wait for a stat or open on a slow share."""
+    live = LiveFiles(process_locks=True)
+    held_during_io: list[bool] = []
+    closer_done: list[bool] = []
+    real_identity = live_file._identity
+    real_open = live_file._open_descriptor
+
+    def identity(info):
+        held_during_io.append(live._lock.locked())
+        return real_identity(info)
+
+    def opening(path):
+        held_during_io.append(live._lock.locked())
+        # The UI closes the file while the worker is still opening it.
+        closer = threading.Thread(target=lambda: (live.close(), closer_done.append(True)))
+        closer.start()
+        closer.join(30)  # a hang guard, not a time budget: close() must not need this thread
+        return real_open(path)
+
+    monkeypatch.setattr(live_file, "_identity", identity)
+    monkeypatch.setattr(live_file, "_open_descriptor", opening)
+    with live.reader(str(data_file)) as reader:
+        assert closer_done == [True]  # close() returned while the descriptor was being opened
+        assert live.closed and live.kept == 1  # ... and left it to this reader
+        assert reader.read(0, 4) == b"\x00\x01\x02\x03"
+    assert held_during_io and not any(held_during_io)  # os.stat, open and os.fstat ran unlocked
+    assert live.kept == 0  # the last reader closed it
+    with pytest.raises(RotationError):
+        with live.reader(str(data_file)):
+            pass
+
+
+def test_concurrent_openers_share_one_kept_descriptor(data_file, monkeypatch):
+    opened, _ = tracked_opens(monkeypatch)
+    live = LiveFiles(process_locks=True)
+    start = threading.Barrier(4)
+    results: list[bytes] = []
+
+    def read():
+        start.wait()
+        with live.reader(str(data_file)) as reader:
+            results.append(reader.read(1, 2))
+
+    threads = [threading.Thread(target=read) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert results == [b"\x01\x02"] * 4 and len(opened) == 1 and live.kept == 1
+    live.close()
+    assert live.kept == 0
+
+
 def test_closing_ignores_descriptors_that_are_already_gone(data_file):
     live = LiveFiles(process_locks=True)
     with live.reader(str(data_file)) as reader:

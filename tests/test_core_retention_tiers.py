@@ -80,15 +80,42 @@ def test_a_backup_named_far_ahead_does_not_anchor_the_tiers():
     plan = policy.plan(hourly + [future], now=BASE)
     # Measured back from at most an hour after now: the hours from now back (23 of
     # them, plus the hour of tolerance) and the newest backup of each of the days.
-    expected = {"/b/future"} | {f"/b/h{hour}" for hour in range(23)} | {"/b/h33", "/b/h57"}
+    # The far-ahead backup ranks after the real history, so the two max_count
+    # slots go to h0 and h1 and no tier wants it.
+    expected = {f"/b/h{hour}" for hour in range(23)} | {"/b/h33", "/b/h57"}
     assert set(kept(plan)) == expected
-    assert {b.path for b in plan.delete} == {b.path for b in hourly} - expected
+    assert {b.path for b in plan.delete} == {b.path for b in hourly} - expected | {"/b/future"}
     assert policy.apply(hourly + [future], now=BASE) == [b.path for b in plan.delete]
     # Without the current time the policy is unchanged: everything is measured from the newest name.
     assert set(kept(policy.plan(hourly + [future]))) == {"/b/future", "/b/h0"}
     # A newest backup within the tolerance still anchors the tiers as before.
     near = BackupInfo("/b/near", 1, BASE + 1800)
     assert policy.plan(hourly + [near], now=BASE) == policy.plan(hourly + [near])
+
+
+def test_many_far_ahead_backups_do_not_take_the_count_tiers_or_size_budget():
+    """Backups named in many future hours and days must not crowd out the real recent history."""
+    hourly = [BackupInfo(f"/b/h{hour}", 10, BASE - hour * HOUR) for hour in range(48)]
+    future = [BackupInfo(f"/b/f{index}", 10, BASE + 30 * DAY + index * 7 * HOUR) for index in range(200)]
+    policy = RetentionPolicy(max_count=3, max_total_bytes=300, keep_hourly=24, keep_daily=7)
+    plan = policy.plan(future + hourly, now=BASE)
+    real = {f"/b/h{hour}" for hour in range(23)}  # the hours from now back within keep_hourly
+    assert real <= set(kept(plan))
+    assert not {b.path for b in future} & set(kept(plan))
+    assert plan.kept_bytes <= 300
+    # keep stays newest first and delete oldest first, as without the current time.
+    assert [b.timestamp for b in plan.keep] == sorted((b.timestamp for b in plan.keep), reverse=True)
+    assert [b.timestamp for b in plan.delete] == sorted(b.timestamp for b in plan.delete)
+    assert {b.path for b in plan.keep} | {b.path for b in plan.delete} == {b.path for b in future + hourly}
+    # Only max_count: the real newest backups get the slots, the future ones are left over.
+    count_only = RetentionPolicy(max_count=3, max_total_bytes=None).plan(future + hourly, now=BASE)
+    assert kept(count_only) == ["/b/h0", "/b/h1", "/b/h2"]
+    # With spare slots the future backups are kept after the real ones.
+    spare = RetentionPolicy(max_count=50, max_total_bytes=None).plan(hourly + future[:2], now=BASE)
+    assert set(kept(spare)) == {b.path for b in hourly} | {"/b/f0", "/b/f1"}
+    # Protected future backups are still never deleted.
+    protected = policy.plan(future + hourly, protect=["/b/f199"], now=BASE)
+    assert "/b/f199" in kept(protected) and real <= set(kept(protected))
 
 
 @pytest.mark.parametrize("now, error", [("now", TypeError), (True, TypeError), (float("nan"), ValueError),
@@ -188,6 +215,21 @@ def test_safe_components():
         assert safe_component(unsafe) == path_key(unsafe)
     with pytest.raises(TypeError):
         safe_component(5)  # type: ignore[arg-type]
+
+
+def test_device_names_and_trailing_dots_are_not_used_as_folder_names(tmp_path):
+    """A project file id such as NUL or abc. from someone else's project must not name a folder."""
+    for unsafe in ("CON", "nul", "Com1", "LPT9", "aux.x", "PRN.backup.1", "abc.", "a..", "abc-1."):
+        assert safe_component(unsafe) == path_key(unsafe)
+    for portable in ("abc", "a.b", "console", "com10", "con1", "nul_", "file-uuid"):
+        assert safe_component(portable) == portable
+    project_dir = tmp_path / "Case.bnpr"
+    internal = str(project_dir / "data" / "x")
+    first = backup_dir_for(internal, "", ProjectLocation(str(project_dir), "p", "abc."))
+    second = backup_dir_for(internal, "", ProjectLocation(str(project_dir), "p", "abc"))
+    assert first != second and os.path.basename(second) == "abc"
+    device = backup_dir_for(internal, str(tmp_path / "vault"), ProjectLocation(str(project_dir), "NUL", "COM1"))
+    assert device == os.path.join(str(tmp_path / "vault"), f"project-{path_key('NUL')}", path_key("COM1"))
 
 
 def test_project_location_validation():

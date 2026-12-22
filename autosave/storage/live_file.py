@@ -145,6 +145,7 @@ class LiveFiles:
         self._process_locks = process_locks
         self._max_retired = max_retired
         self._lock = threading.Lock()
+        self._open_lock = threading.Lock()
         self._kept: dict[str, _Kept] = {}
         self._retired: list[int] = []
         self._active = 0
@@ -215,23 +216,35 @@ class LiveFiles:
         with self._lock:
             if self._closed and self._active == 0:
                 raise RotationError(f"{path} is no longer open for backups")
-            current = _identity(os.stat(path))
-            kept = self._kept.get(key)
-            if kept is not None and kept.identity != current:
-                del self._kept[key]
-                self._retire(kept.fd)
-                kept = None
-            if kept is None:
-                fd = _open_descriptor(path)
-                try:
-                    identity = _identity(os.fstat(fd))
-                except BaseException:
-                    os.close(fd)
-                    raise
-                kept = _Kept(fd, identity)
-                self._kept[key] = kept
+            # Counted as a reader from here on, so close() leaves the descriptors to
+            # the last release instead of closing them while this one opens.
             self._active += 1
-            return kept
+        try:
+            # The file I/O (which can block on a slow share) runs outside _lock, so
+            # close() on the main thread never waits for it; _open_lock keeps the
+            # openers one at a time, so a file never gets two kept descriptors.
+            with self._open_lock:
+                current = _identity(os.stat(path))
+                with self._lock:
+                    kept = self._kept.get(key)
+                    if kept is not None and kept.identity != current:
+                        del self._kept[key]
+                        self._retire(kept.fd)
+                        kept = None
+                if kept is None:
+                    fd = _open_descriptor(path)
+                    try:
+                        identity = _identity(os.fstat(fd))
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    kept = _Kept(fd, identity)
+                    with self._lock:
+                        self._kept[key] = kept
+        except BaseException:
+            self._release()
+            raise
+        return kept
 
     def _release(self) -> None:
         with self._lock:

@@ -188,8 +188,10 @@ class NamingTemplate:
         names within the file-system limit.  When the stem starts the name and the
         name would then be refused for how it starts (a Windows device name such
         as ``aux.`` or ``con.exe.``, or :data:`TEMP_PREFIX`), the stem is written
-        as ``_<stem>``, so such databases can be backed up too.  Names that are
-        valid as they are never change.
+        as ``_<stem>``, so such databases can be backed up too.  Likewise, when the
+        stem or the extension ends the name and ends with a dot or a space (stem
+        ``foo.`` of ``foo..bndb``), it is written with a trailing ``_``.  Names that
+        are valid as they are never change.
         """
         if not isinstance(stem, str) or not isinstance(ext, str):
             raise TypeError("stem and ext must be str")
@@ -199,7 +201,23 @@ class NamingTemplate:
         if stem_first and _reserved_start(prefix + format_millis(0)) is not None:
             values["stem"] = truncate_utf8(_STEM_ESCAPE + values["stem"], MAX_STEM_BYTES)
             prefix, suffix, _ = self._join(values)
+        ending = self._ending_field(values)
+        if ending is not None and values[ending][-1] in ". ":
+            limit = MAX_STEM_BYTES if ending == "stem" else MAX_EXT_BYTES
+            values[ending] = truncate_utf8(values[ending], limit - len(_STEM_ESCAPE)) + _STEM_ESCAPE
+            prefix, suffix, _ = self._join(values)
         return prefix, suffix
+
+    def _ending_field(self, values: dict[str, str]) -> str | None:
+        """The field whose (non-empty) value ends the name, or ``None``."""
+        for is_field, value in reversed(self._parts):
+            if not is_field:
+                return None
+            if value == "timestamp":
+                return None
+            if values[value]:
+                return value
+        return None
 
     def _join(self, values: dict[str, str]) -> tuple[str, str, bool]:
         """``(text before {timestamp}, text after it, whether the stem starts the name)``."""

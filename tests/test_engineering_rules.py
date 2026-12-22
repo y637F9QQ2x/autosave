@@ -394,3 +394,74 @@ def test_the_fake_api_is_the_one_under_test():
     fake_dir = os.path.join(ROOT, "tests", "fake_binaryninja")
     assert os.path.abspath(binaryninja.__file__).startswith(fake_dir)
     assert os.path.abspath(binaryninjaui.__file__).startswith(fake_dir)
+
+
+_CLOCKS = frozenset({"monotonic", "perf_counter", "process_time", "monotonic_ns", "perf_counter_ns"})
+
+
+def _reads_a_clock(node: ast.AST, timed: set[str]) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            func = child.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name in _CLOCKS:
+                return True
+        if isinstance(child, ast.Name) and child.id in timed:
+            return True
+    return False
+
+
+def _unguarded_clock_asserts(tree: ast.AST) -> list[int]:
+    found: list[int] = []
+
+    def visit(node: ast.AST, guarded: bool, timed: set[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, guarded, set())
+                continue
+            if isinstance(child, ast.Assign) and _reads_a_clock(child.value, timed):
+                timed |= {target.id for target in child.targets if isinstance(target, ast.Name)}
+            if isinstance(child, ast.Assert) and not guarded and any(
+                isinstance(part, ast.Compare)
+                and any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in part.ops)
+                and _reads_a_clock(part, timed)
+                for part in ast.walk(child.test)
+            ):
+                found.append(child.lineno)
+            if isinstance(child, ast.If) and "AUTOSAVE_PERF" in ast.dump(child.test):
+                for inner in child.body:
+                    visit(ast.Module(body=[inner], type_ignores=[]), True, timed)
+                for inner in child.orelse:
+                    visit(ast.Module(body=[inner], type_ignores=[]), guarded, timed)
+                continue
+            visit(child, guarded, timed)
+
+    visit(tree, False, set())
+    return found
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_clock_budgets_run_only_with_autosave_perf(path):
+    """Shared CI runners are slower: comparing elapsed time against a number is opt-in."""
+    with open(path, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), path)
+    assert _unguarded_clock_asserts(tree) == [], f"{_rel(path)}: elapsed-time assert outside AUTOSAVE_PERF"
+
+
+def test_the_clock_budget_check_finds_unguarded_asserts():
+    tree = ast.parse(
+        "import os, time\n"
+        "def bad():\n"
+        "    started = time.monotonic()\n"
+        "    assert time.monotonic() - started < 8\n"
+        "def also_bad():\n"
+        "    t = time.perf_counter()\n"
+        "    elapsed = time.perf_counter() - t\n"
+        "    assert elapsed < 5\n"
+        "def good():\n"
+        "    started = time.monotonic()\n"
+        "    if os.environ.get('AUTOSAVE_PERF'):\n"
+        "        assert time.monotonic() - started < 8\n"
+        "    assert started is not None\n"
+    )
+    assert _unguarded_clock_asserts(tree) == [4, 8]  # a functional check of a time stays allowed

@@ -11,7 +11,9 @@ wanted backups from the newest to the oldest.
 A backup named more than :data:`CLOCK_SKEW_TOLERANCE` after the current time
 (made while the system clock was ahead) does not move the tiers into the future
 when the caller passes the current time: they are then measured back from at
-most that much after it, so one such backup cannot thin away the history.
+most that much after it, so one such backup cannot thin away the history.  Such
+backups also rank after the plausible ones for the ``max_count`` slots and the
+size limit, and only their hour or day of the tiers' reference can want them.
 """
 
 from __future__ import annotations
@@ -173,7 +175,7 @@ class RetentionPolicy:
             count += 1
         if not newest_first:
             return wanted
-        reference = newest_first[0].timestamp
+        reference = max(backup.timestamp for backup in newest_first)
         if now is not None:
             # A backup named far ahead (the clock was wrong) must not move the tiers.
             reference = min(reference, now + CLOCK_SKEW_TOLERANCE)
@@ -184,6 +186,8 @@ class RetentionPolicy:
             seen: set[int] = set()
             for backup in newest_first:
                 bucket = math.floor((backup.timestamp + offset) / width)
+                if bucket > newest_bucket:
+                    continue  # named after the reference: not part of the history it measures
                 if newest_bucket - bucket >= span:
                     break  # newest first: every later backup is older still
                 if bucket not in seen:
@@ -212,23 +216,29 @@ class RetentionPolicy:
             protect = (protect,)
         protected = {path for path in protect if isinstance(path, str)} & set(unique)
         newest_first = sorted(unique.values(), key=lambda b: (b.timestamp, b.path), reverse=True)
-        wanted = self._wanted(newest_first, protected, current)
+        ranked = newest_first
+        if current is not None:
+            # Backups named implausibly far ahead come after the real history, so
+            # they never take its count slots or its share of the size limit.
+            limit = current + CLOCK_SKEW_TOLERANCE
+            ranked = [b for b in newest_first if b.timestamp <= limit] + [
+                b for b in newest_first if b.timestamp > limit
+            ]
+        wanted = self._wanted(ranked, protected, current)
         total = sum(unique[path].size for path in protected)
-        keep: list[BackupInfo] = []
-        delete: list[BackupInfo] = []
+        kept: set[str] = set(protected)
         full = False
-        for backup in newest_first:
+        for backup in ranked:
             if backup.path in protected:
-                keep.append(backup)
                 continue
             if backup.path in wanted and not full:
                 if self.max_total_bytes is None or total + backup.size <= self.max_total_bytes:
-                    keep.append(backup)
+                    kept.add(backup.path)
                     total += backup.size
                     continue
                 full = True
-            delete.append(backup)
-        delete.reverse()
+        keep = [backup for backup in newest_first if backup.path in kept]
+        delete = [backup for backup in reversed(newest_first) if backup.path not in kept]
         return RetentionPlan(keep=tuple(keep), delete=tuple(delete))
 
     def apply(

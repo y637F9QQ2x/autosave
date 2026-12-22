@@ -177,6 +177,41 @@ def test_escaped_stems_stay_within_the_stem_limit():
     assert template.match(template.render_millis(stem, ".bndb", STAMP), stem, ".bndb") == STAMP
 
 
+@pytest.mark.parametrize(
+    "template, stem, ext, expected",
+    [
+        ("{timestamp}_{stem}", "foo.", ".bndb", "20090213T233130.123Z_foo._"),
+        ("{timestamp}-{stem}{ext}", "foo.", "", "20090213T233130.123Z-foo._"),
+        ("{timestamp}-{stem}{ext}", "foo ", "", "20090213T233130.123Z-foo _"),
+        ("{timestamp}-{stem}{ext}", "foo", ".", "20090213T233130.123Z-foo._"),
+        ("{timestamp}-{stem}{ext}", "foo.", ".bndb", "20090213T233130.123Z-foo..bndb"),  # ext ends it
+        ("{stem}.{timestamp}{ext}", "foo.", ".bndb", "foo..20090213T233130.123Z.bndb"),  # unchanged
+    ],
+)
+def test_stems_and_extensions_that_would_end_a_name_with_a_dot_or_space_are_escaped(template, stem, ext, expected):
+    """foo..bndb has the stem 'foo.': a template ending with {stem} must still name its backups."""
+    from autosave.core.config import _check_naming
+
+    _check_naming(template)  # the setting is accepted ...
+    parsed = NamingTemplate(template)
+    name = parsed.render_millis(stem, ext, STAMP)  # ... and the backup can be named
+    assert name == expected
+    validate_file_name(name)
+    assert parsed.match(name, stem, ext) == STAMP
+
+
+def test_escaped_trailing_values_stay_within_their_limits():
+    template = NamingTemplate("{timestamp}-{stem}{ext}")
+    stem = "x" * (MAX_STEM_BYTES - 2) + ".. tail"  # truncated to end in a dot
+    _, suffix = template.affixes(stem, "")
+    assert suffix.endswith("._") and utf8_length(suffix) == 1 + MAX_STEM_BYTES
+    validate_file_name(template.render_millis(stem, "", STAMP))
+    ext = "." + "y" * (MAX_EXT_BYTES - 3) + "  z"  # truncated to end in a space
+    _, suffix = template.affixes("db", ext)
+    assert suffix.endswith(" _") and utf8_length(suffix) == 1 + 2 + MAX_EXT_BYTES
+    validate_file_name(template.render_millis("db", ext, STAMP))
+
+
 def test_rendering_rejects_bad_times():
     template = NamingTemplate(DEFAULT_NAMING)
     for value in (-1, 10**20, True, 1.5):
