@@ -34,12 +34,14 @@ from typing import Callable, Protocol
 from ..core.config import MIB, AutosaveConfig
 from ..core.errors import AutosaveError, BackupCancelled, InsufficientSpace, RotationError, SchedulerError, VerificationError
 from ..core.layout import DATABASE_EXTENSION, ProjectLocation, backup_dir_for, new_database_path
+from ..core.report import format_time
 from ..core.retention import CLOCK_SKEW_TOLERANCE
 from ..core.scheduler import Action, AutosaveScheduler, State
 from ..core.status import AUTO, USER, BackupSummary, SessionStatus, summarize_backups
 from .header_check import verify_copy
 from .live_file import LiveFiles
 from .rotation import (
+    PruneResult,
     database_footprint,
     discard_backup,
     list_backups,
@@ -294,6 +296,7 @@ class AutosaveSession:
         self._last_error: str | None = None
         self._backups = 0
         self._backup_failures = 0
+        self._size_limited = 0
         self._backup_state: tuple[str, str] | None = None
         # ``baseline``: the as-opened backup an earlier session of the same open
         # file made (or found). It stays the baseline (protected from pruning)
@@ -935,6 +938,7 @@ class AutosaveSession:
                         "debug", "pruned", f"Autosave removed {count} old backup{'s' if count != 1 else ''} of {self._name}."
                     )
                 )
+            self._report_size_limit(events, pruned)
             for failed_path, reason in pruned.failed[:MAX_REPORTED_PRUNE_FAILURES]:
                 events.append(
                     SessionEvent("warn", "prune_failed", f"Autosave could not remove the old backup {failed_path}: {reason}.")
@@ -943,6 +947,27 @@ class AutosaveSession:
             remove_stale_temp_files(location.directory, now)
         except Exception:  # best-effort cleanup of interrupted copies
             pass
+
+    def _report_size_limit(self, events: list[SessionEvent], pruned: PruneResult) -> None:
+        """Warn once when the size limit removed backups the retention tiers wanted."""
+        dropped = pruned.dropped_by_size
+        if dropped <= 0:
+            self._size_limited = 0
+            self._notices.discard("size_limited")
+            return
+        self._size_limited = dropped
+        limit = self._config.max_backup_bytes
+        limit_text = f" ({_mib(limit)})" if limit is not None else ""
+        reach = ""
+        if pruned.kept:
+            reach = f"; the kept history reaches back only to {format_time(pruned.kept[-1].timestamp)}"
+        self._notice(
+            events,
+            "size_limited",
+            "warn",
+            f"Autosave removed {dropped} backup{'s' if dropped != 1 else ''} of {self._name} that the retention "
+            f"settings would keep, to stay within the backup size limit{limit_text}{reach}.",
+        )
 
     def _fail_backup(self, events: list[SessionEvent], detail: str) -> None:
         self._backup_failures += 1
@@ -982,6 +1007,7 @@ class AutosaveSession:
             held=self._held,
             origin=self._origin,
             last_backup_time=self._last_backup_time,
+            size_limited=self._size_limited,
         )
 
     def _refresh(self) -> None:

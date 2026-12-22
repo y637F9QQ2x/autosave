@@ -206,6 +206,9 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = tuple((key, _user_only(proper
 """``(key, properties)`` of every setting as registered: all of them user settings only."""
 _DATABASE_FILTER = "Binary Ninja Database (*.bndb);;All Files (*)"
 """Name filter of the save dialog for a restored copy (a Qt file-dialog filter)."""
+LARGE_CHOICE_THRESHOLD = 50
+"""Restore a Backup lists more backups than this in a filterable list
+(``get_large_choice_input``) instead of a combo box."""
 
 _REGISTERED = False
 _SERVICE: AutosaveService | None = None
@@ -546,7 +549,12 @@ def _offer_backups(key: Any, name: str, location: BackupLocation, in_project: bo
         return
     status = service().status(key) if _SERVICE is not None else None
     choices = _backup_choices(backups, _now(), None if status is None else status.baseline)
-    index = bn.get_choice_input(f"Backups of {name}, newest first:", "Restore a Backup", choices)
+    if len(choices) > LARGE_CHOICE_THRESHOLD and hasattr(bn, "get_large_choice_input"):
+        # A combo box with hundreds of rows is hard to use: this list can be filtered.
+        # Its prompt is the text of the dialog's button in the UI.
+        index = bn.get_large_choice_input("Restore", "Restore a Backup", choices)
+    else:
+        index = bn.get_choice_input(f"Backups of {name}, newest first:", "Restore a Backup", choices)
     if index is None or not 0 <= int(index) < len(backups):
         return
     chosen = backups[int(index)]

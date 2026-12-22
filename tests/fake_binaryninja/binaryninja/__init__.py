@@ -561,6 +561,13 @@ def get_choice_input(prompt: str, title: str, choices: list[str]) -> int | None:
     return _answer("get_choice_input")
 
 
+def get_large_choice_input(prompt: str, title: str, choices: list[str]) -> int | None:
+    for choice in choices:
+        str(choice).encode("charmap")  # the real API does this and raises the same way
+    interaction_calls.append(("get_large_choice_input", (prompt, title, list(choices))))
+    return _answer("get_large_choice_input")
+
+
 def get_directory_name_input(prompt: str, default_name: str = "") -> str | None:
     interaction_calls.append(("get_directory_name_input", (prompt, default_name)))
     return _answer("get_directory_name_input")

@@ -210,7 +210,15 @@ def _details(status: SessionStatus, now: float | None, tz: tzinfo | None) -> lis
         ("Backup folder", status.backup_directory or "-"),
     ]
     if status.inventory is not None:
-        rows.append(("Backups on disk", _inventory(status.inventory, now, tz)))
+        on_disk = _inventory(status.inventory, now, tz)
+        dropped = status.size_limited
+        if dropped > 0:
+            several = dropped != 1
+            on_disk += (
+                f"; size limit reached, history shortened ({dropped} backup{'s' if several else ''} "
+                f"the retention settings would keep {'were' if several else 'was'} removed)"
+            )
+        rows.append(("Backups on disk", on_disk))
     if status.backup_note:
         rows.append(("Backups", status.backup_note))
     last = status.last_backup or "none"

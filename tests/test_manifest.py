@@ -258,6 +258,70 @@ def test_pytest_configuration():
     assert "fail_under = 90" in text
 
 
+def _toml_tables(text: str) -> dict[str, dict[str, str]]:
+    """``{table: {key: raw value}}`` of a flat TOML file (``tomllib`` needs Python 3.11).
+
+    Only what pyproject.toml uses here: ``[table]`` headers and one-line
+    ``key = value`` pairs; comments and blank lines are skipped, a key set twice
+    in one table fails."""
+    tables: dict[str, dict[str, str]] = {}
+    current: dict[str, str] | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = re.fullmatch(r"\[([A-Za-z0-9_.-]+)\]", line)
+        if header:
+            assert header.group(1) not in tables, f"table [{header.group(1)}] appears twice"
+            current = tables[header.group(1)] = {}
+            continue
+        key, sep, value = line.partition("=")
+        assert sep and current is not None, f"unexpected line in pyproject.toml: {raw!r}"
+        key = key.strip()
+        assert key not in current, f"{key} is set twice"
+        current[key] = value.split(" #")[0].strip()
+    return tables
+
+
+def test_toml_table_reader():
+    tables = _toml_tables('# c\n[a]\nx = 1\n\n[b.c]\ny = "z"  # note\n')
+    assert tables == {"a": {"x": "1"}, "b.c": {"y": '"z"'}}
+    for broken in ("x = 1\n", "[a]\nx = 1\nx = 2\n", "[a]\n[a]\n", "[a]\njunk\n"):
+        with pytest.raises(AssertionError):
+            _toml_tables(broken)
+
+
+def test_pyproject_tables_hold_the_exact_tool_settings():
+    tables = _toml_tables(_read("pyproject.toml"))
+    assert set(tables) == {"tool.pytest.ini_options", "tool.coverage.run", "tool.coverage.report"}
+    assert "project" not in tables  # not an installable distribution
+    assert tables["tool.pytest.ini_options"] == {
+        "testpaths": '["tests"]',
+        "addopts": '"--import-mode=importlib -q"',
+    }
+    assert tables["tool.coverage.run"] == {"source": '["autosave"]', "branch": "true"}
+    report = tables["tool.coverage.report"]
+    assert report["include"] == '["autosave/core/*", "autosave/storage/*"]'
+    assert report["fail_under"] == "90"
+    assert report["show_missing"] == "true"
+    assert _read("pyproject.toml").splitlines()[0] == (
+        "# Autosave is a Binary Ninja plugin, not an installable Python distribution."
+    )
+
+
+def test_gitattributes_has_no_line_that_undoes_lf():
+    lines = [line.strip() for line in _read(".gitattributes").splitlines()]
+    assert "\r" not in _read(".gitattributes")
+    assert lines[0] == "* text=auto eol=lf"
+    for line in lines[1:]:
+        if not line or line.startswith("#"):
+            continue
+        attributes = line.split()[1:]
+        for attribute in attributes:
+            assert attribute not in ("-text", "binary", "eol=crlf", "text=false", "!text", "!eol"), line
+            assert not attribute.startswith("eol=") or attribute == "eol=lf", line
+
+
 def test_ci_runs_the_full_matrix_and_release_uses_the_vector35_action():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',

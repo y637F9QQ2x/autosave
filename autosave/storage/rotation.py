@@ -105,6 +105,9 @@ class PruneResult:
     """``(path, reason)`` for backups that should have been deleted but were not."""
     kept: tuple[BackupInfo, ...]
     """Remaining backups, newest first."""
+    dropped_by_size: int = 0
+    """Backups the retention tiers wanted that were deleted to stay within the
+    size limit (see :attr:`~..core.retention.RetentionPlan.dropped_by_size`)."""
 
 
 def _template(naming: str | NamingTemplate) -> NamingTemplate:
@@ -649,7 +652,7 @@ def prune_backups(
             failed.append((backup.path, _reason(exc)))
             continue
         deleted.append(backup.path)
-    return PruneResult(deleted=tuple(deleted), failed=tuple(failed), kept=plan.keep)
+    return PruneResult(deleted=tuple(deleted), failed=tuple(failed), kept=plan.keep, dropped_by_size=plan.dropped_by_size)
 
 
 def _backup_name_test(src_name: str, naming: str | NamingTemplate) -> Callable[[str], bool]:

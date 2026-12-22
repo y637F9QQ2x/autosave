@@ -7,6 +7,7 @@ documented error, never IndexError, RecursionError or a crash, plus invariants.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import random
@@ -19,7 +20,7 @@ from autosave.storage.session import ViewStatus
 from autosave.core.layout import backup_dir_for, new_database_path
 from autosave.core.naming import DEFAULT_NAMING, NamingTemplate, match_affixes, validate_file_name
 from autosave.core.report import escape_markdown, format_duration, format_time, render_markdown, render_text
-from autosave.core.retention import BackupInfo, RetentionPolicy
+from autosave.core.retention import CLOCK_SKEW_TOLERANCE, BackupInfo, RetentionPolicy
 from autosave.storage.rotation import list_backups
 from autosave.core.scheduler import Action, AutosaveScheduler, SchedulerConfig, State
 from autosave.storage.session import AutosaveSession, SaveResult
@@ -240,6 +241,140 @@ def test_fuzz_retention_policy():
         shuffled = list(items)
         rng.shuffle(shuffled)
         assert policy.plan(shuffled, protect) == plan
+
+
+TIER_NOW = 1_800_000_000.0
+TIER_SCALES = [60, 3600, 6 * 3600, 86_400, 7 * 86_400, 90 * 86_400, 3 * 365 * 86_400]
+
+
+def _tier_items(rng: random.Random, now: float) -> list[BackupInfo]:
+    scale = rng.choice(TIER_SCALES)
+    items = []
+    for index in range(rng.randint(0, 40)):
+        roll = rng.random()
+        if roll < 0.08:
+            offset = rng.uniform(CLOCK_SKEW_TOLERANCE + 1, 30 * 86_400)  # named while the clock was ahead
+        elif roll < 0.12:
+            offset = rng.uniform(0, CLOCK_SKEW_TOLERANCE)  # slightly ahead: still plausible
+        else:
+            offset = -rng.uniform(0, scale)
+        size = rng.choice([0, 1, 100, 1000, 10**6])
+        items.append(BackupInfo(f"/b/{index}", size, float(round(now + offset, 3))))
+    return items
+
+
+def test_fuzz_retention_tiers():
+    """The hourly and daily tiers, the future-dated ranking and the reference clamp,
+    with timestamps from minutes to years apart."""
+    rng = random.Random(42)
+    for iteration in range(ITERATIONS):
+        now = TIER_NOW + rng.uniform(-86_400, 86_400)
+        current = now if rng.random() < 0.85 else None
+        items = _tier_items(rng, now)
+        policy = RetentionPolicy(
+            max_count=rng.choice([None, 0, 1, 3, 10]),
+            max_total_bytes=rng.choice([None, None, 0, 500, 5000, 3 * 10**6]),
+            keep_hourly=rng.choice([0, 0, 1, 2, 24, 72, 720]),
+            keep_daily=rng.choice([0, 0, 1, 7, 30, 3650]),
+            day_offset=rng.choice([0, 3600, -18_000, 19_800, -12_600, rng.randint(-86_400, 86_400)]),
+        )
+        limit = None if current is None else current + CLOCK_SKEW_TOLERANCE
+        plausible = [item for item in items if limit is None or item.timestamp <= limit]
+        ranked = sorted(plausible, key=lambda item: (item.timestamp, item.path), reverse=True)
+        if limit is not None:
+            ranked += sorted(
+                (item for item in items if item.timestamp > limit), key=lambda item: (item.timestamp, item.path),
+                reverse=True,
+            )
+        protect: set[str] = set()
+        if ranked and rng.random() < 0.5:
+            protect.add(ranked[0].path)  # as the session does: the newest backup is always protected
+        if items and rng.random() < 0.3:
+            protect.add(rng.choice(items).path)
+        plan = policy.plan(items, protect, now=current)
+        by_path = {item.path: item for item in items}
+        kept = {item.path for item in plan.keep}
+        deleted = {item.path for item in plan.delete}
+        assert kept | deleted == set(by_path) and not kept & deleted
+        assert protect <= kept
+
+        # Count picks: the newest non-protected backups in ranking order.
+        free = [item for item in ranked if item.path not in protect]
+        if policy.max_count is None:
+            count_picks = {item.path for item in free}
+        else:
+            count_picks = {item.path for item in free[: max(0, policy.max_count - len(protect))]}
+        reference = None
+        if items:
+            reference = max(item.timestamp for item in items)
+            if current is not None:
+                reference = min(reference, current + CLOCK_SKEW_TOLERANCE)
+        tiers = [
+            (span, width, offset)
+            for span, width, offset in ((policy.keep_hourly, 3600, 0), (policy.keep_daily, 86_400, policy.day_offset))
+            if span > 0
+        ]
+
+        def bucket(timestamp: float, width: int, offset: int) -> int:
+            return math.floor((timestamp + offset) / width)
+
+        # Every kept backup is protected, a count pick or inside a tier's window.
+        tier_only = kept - protect - count_picks
+        for path in tier_only:
+            item = by_path[path]
+            assert any(
+                0 <= bucket(reference, width, offset) - bucket(item.timestamp, width, offset) < span
+                for span, width, offset in tiers
+            ), (iteration, path)
+        # At most one pick per tier and bucket: one hourly plus one daily pick per hour.
+        assert len(tier_only) <= policy.keep_hourly + policy.keep_daily
+        for width, offset, most in ((3600, 0, 2 if policy.keep_daily else 1), (86_400, policy.day_offset, None)):
+            if most is None and policy.keep_hourly:
+                continue  # many hourly picks can share a day
+            per_bucket: dict[int, int] = {}
+            for path in tier_only:
+                key = bucket(by_path[path].timestamp, width, offset)
+                per_bucket[key] = per_bucket.get(key, 0) + 1
+            assert all(value <= (most or 1) for value in per_bucket.values()), iteration
+
+        # The newest plausible backup is kept whenever the limits leave room for it.
+        if plausible:
+            newest = ranked[0]
+            protected_size = sum(by_path[path].size for path in protect)
+            fits = policy.max_total_bytes is None or newest.size + protected_size <= policy.max_total_bytes
+            slot = policy.max_count is None or policy.max_count > len(protect)
+            if newest.path in protect or (fits and slot):
+                assert newest.path in kept, iteration
+
+        # The size limit removes a newest-first run of the wanted backups, and
+        # dropped_by_size counts exactly those.
+        unlimited = dataclasses.replace(policy, max_total_bytes=None).plan(items, protect, now=current)
+        wanted = {item.path for item in unlimited.keep} - protect
+        assert kept - protect <= wanted
+        assert plan.dropped_by_size == len(wanted) - len(kept - protect)
+        assert 0 <= plan.dropped_by_size <= len(plan.delete)
+        if policy.max_total_bytes is None:
+            assert plan.dropped_by_size == 0 and plan == unlimited
+        wanted_ranked = [item.path for item in ranked if item.path in wanted]
+        kept_ranked = [path for path in wanted_ranked if path in kept]
+        assert wanted_ranked[: len(kept_ranked)] == kept_ranked  # no gap in the kept history
+
+        # Unprotected future-dated backups never take a count slot or room from a
+        # plausible one: whatever the plausible count picks keep without them, they
+        # keep with them.
+        if current is not None:
+            future = {item.path for item in items if item.timestamp > limit} - protect
+            reduced_items = [item for item in items if item.path not in future]
+            reduced = policy.plan(reduced_items, protect, now=current)
+            reduced_kept = {item.path for item in reduced.keep}
+            assert (reduced_kept & count_picks) - future <= kept, iteration
+            if not tiers:
+                assert reduced_kept == kept - future, iteration
+
+        # Order independence (with the current time given).
+        shuffled = list(items)
+        rng.shuffle(shuffled)
+        assert policy.plan(shuffled, protect, now=current) == plan
 
 
 VALUE_POOL = [

@@ -86,6 +86,9 @@ class RetentionPlan:
     """Kept backups, newest first."""
     delete: tuple[BackupInfo, ...]
     """Backups to delete, oldest first."""
+    dropped_by_size: int = 0
+    """How many of the deleted backups the tiers wanted but the size limit did
+    not leave room for (0 when the size limit removed nothing)."""
 
     @property
     def kept_bytes(self) -> int:
@@ -228,18 +231,20 @@ class RetentionPolicy:
         total = sum(unique[path].size for path in protected)
         kept: set[str] = set(protected)
         full = False
+        dropped = 0
         for backup in ranked:
             if backup.path in protected:
                 continue
-            if backup.path in wanted and not full:
-                if self.max_total_bytes is None or total + backup.size <= self.max_total_bytes:
+            if backup.path in wanted:
+                if not full and (self.max_total_bytes is None or total + backup.size <= self.max_total_bytes):
                     kept.add(backup.path)
                     total += backup.size
                     continue
                 full = True
+                dropped += 1
         keep = [backup for backup in newest_first if backup.path in kept]
         delete = [backup for backup in reversed(newest_first) if backup.path not in kept]
-        return RetentionPlan(keep=tuple(keep), delete=tuple(delete))
+        return RetentionPlan(keep=tuple(keep), delete=tuple(delete), dropped_by_size=dropped)
 
     def apply(
         self, backups: Iterable[BackupInfo], protect: Iterable[str] = (), *, now: float | None = None

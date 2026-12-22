@@ -110,7 +110,9 @@ Python 3 and no other packages.
   database you work on all day keeps about the last 50 minutes in full detail,
   the last day hour by hour and the last week day by day (at most 41 files).
   `autosave.maxBackupSizeMiB` (default: 2048 MiB) limits the total size of the
-  kept backups: when it is reached, the oldest backups go first. The newest
+  kept backups: when it is reached, the oldest backups go first, so a large
+  database may keep a much shorter history than the settings above ask for
+  (a warning is logged, and Show Status says so). The newest
   backup and the one from before the first autosave are always kept, even when
   together they exceed the limit. A database that alone is larger than the limit
   is not backed up at all (a warning is logged once, and Show Status says so).

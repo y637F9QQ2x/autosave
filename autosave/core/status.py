@@ -63,6 +63,9 @@ class SessionStatus:
     """The backups on disk (only filled in when asked for)."""
     last_backup_time: float | None = None
     """Wall-clock time of the last backup this session made."""
+    size_limited: int = 0
+    """Backups the retention tiers wanted that the last pruning removed to stay
+    within the backup size limit (0 when the size limit removed nothing)."""
 
 
 def summarize_backups(backups: list[BackupInfo]) -> BackupSummary:
