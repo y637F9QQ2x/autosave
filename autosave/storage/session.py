@@ -959,8 +959,12 @@ class AutosaveSession:
         limit = self._config.max_backup_bytes
         limit_text = f" ({_mib(limit)})" if limit is not None else ""
         reach = ""
-        if pruned.kept:
-            reach = f"; the kept history reaches back only to {format_time(pruned.kept[-1].timestamp)}"
+        # The as-opened backup is protected and often far older than the rest:
+        # the history the size limit shortened is the other kept backups.
+        history = [backup for backup in pruned.kept if backup.path != self._baseline]
+        if history:
+            apart = "apart from the as-opened backup, " if len(history) != len(pruned.kept) else ""
+            reach = f"; {apart}the kept history reaches back only to {format_time(history[-1].timestamp)}"
         self._notice(
             events,
             "size_limited",

@@ -478,6 +478,43 @@ def test_prune_reports_failures(database, backup_dir, monkeypatch):
     assert list(result.deleted) == created[1:3]
 
 
+def test_prune_counts_only_size_drops_that_were_deleted(database, backup_dir, monkeypatch):
+    size = database.stat().st_size
+    created = [rotate_backup(str(database), str(backup_dir), now=T0 + step) for step in range(4)]
+    policy = RetentionPolicy(max_count=None, max_total_bytes=size)
+    assert policy.plan(list_backups(str(backup_dir), str(database), DEFAULT_NAMING)).size_dropped == set(created[:3])
+    real_remove = os.remove
+
+    def selective(path):
+        if path == created[0]:
+            raise PermissionError(13, "Permission denied")
+        if path == created[1]:
+            real_remove(path)
+            raise FileNotFoundError(2, "No such file")  # gone already: counts as deleted
+        real_remove(path)
+
+    monkeypatch.setattr(rotation.os, "remove", selective)
+    result = prune_backups(str(backup_dir), str(database), DEFAULT_NAMING, policy)
+    assert result.failed == ((created[0], "Permission denied"),)
+    assert list(result.deleted) == created[1:3]
+    assert result.dropped_by_size == 2
+
+
+def test_prune_reports_no_size_drops_when_every_delete_fails(database, backup_dir, monkeypatch):
+    size = database.stat().st_size
+    created = [rotate_backup(str(database), str(backup_dir), now=T0 + step) for step in range(3)]
+
+    def refuse(path):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(rotation.os, "remove", refuse)
+    policy = RetentionPolicy(max_count=None, max_total_bytes=size)
+    result = prune_backups(str(backup_dir), str(database), DEFAULT_NAMING, policy)
+    assert result.deleted == () and len(result.failed) == 2
+    assert result.dropped_by_size == 0
+    assert sorted(os.listdir(backup_dir)) == sorted(os.path.basename(path) for path in created)
+
+
 def test_prune_never_follows_links_out_of_the_folder(database, backup_dir, monkeypatch):
     created = [rotate_backup(str(database), str(backup_dir), now=T0 + step) for step in range(3)]
     monkeypatch.setattr(rotation.os.path, "islink", lambda path: path == created[0])

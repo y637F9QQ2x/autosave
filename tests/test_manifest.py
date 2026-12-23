@@ -318,8 +318,33 @@ def test_gitattributes_has_no_line_that_undoes_lf():
             continue
         attributes = line.split()[1:]
         for attribute in attributes:
-            assert attribute not in ("-text", "binary", "eol=crlf", "text=false", "!text", "!eol"), line
-            assert not attribute.startswith("eol=") or attribute == "eol=lf", line
+            assert not _undoes_lf(attribute), line
+
+
+def _undoes_lf(attribute):
+    """Whether a .gitattributes attribute can stop text files from being stored
+    and checked out with LF (``crlf`` is git's legacy spelling of ``text``)."""
+    if attribute in ("-text", "binary", "text=false", "!text", "-eol", "!eol", "-crlf", "crlf", "!crlf"):
+        return True
+    if attribute.startswith("eol="):
+        return attribute != "eol=lf"
+    if attribute.startswith("crlf="):
+        return attribute != "crlf=input"
+    return False
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    ["-text", "binary", "text=false", "!text", "eol=crlf", "eol=native", "-eol", "!eol",
+     "-crlf", "crlf", "!crlf", "crlf=true"],
+)
+def test_gitattributes_check_rejects_every_spelling_that_undoes_lf(attribute):
+    assert _undoes_lf(attribute)
+
+
+@pytest.mark.parametrize("attribute", ["text", "text=auto", "eol=lf", "crlf=input", "linguist-generated", "diff=python"])
+def test_gitattributes_check_accepts_lf_keeping_attributes(attribute):
+    assert not _undoes_lf(attribute)
 
 
 def test_ci_runs_the_full_matrix_and_release_uses_the_vector35_action():

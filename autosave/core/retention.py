@@ -89,6 +89,8 @@ class RetentionPlan:
     dropped_by_size: int = 0
     """How many of the deleted backups the tiers wanted but the size limit did
     not leave room for (0 when the size limit removed nothing)."""
+    size_dropped: frozenset[str] = frozenset()
+    """Paths of those backups (``len(size_dropped) == dropped_by_size``)."""
 
     @property
     def kept_bytes(self) -> int:
@@ -231,7 +233,7 @@ class RetentionPolicy:
         total = sum(unique[path].size for path in protected)
         kept: set[str] = set(protected)
         full = False
-        dropped = 0
+        dropped: set[str] = set()
         for backup in ranked:
             if backup.path in protected:
                 continue
@@ -241,10 +243,12 @@ class RetentionPolicy:
                     total += backup.size
                     continue
                 full = True
-                dropped += 1
+                dropped.add(backup.path)
         keep = [backup for backup in newest_first if backup.path in kept]
         delete = [backup for backup in reversed(newest_first) if backup.path not in kept]
-        return RetentionPlan(keep=tuple(keep), delete=tuple(delete), dropped_by_size=dropped)
+        return RetentionPlan(
+            keep=tuple(keep), delete=tuple(delete), dropped_by_size=len(dropped), size_dropped=frozenset(dropped)
+        )
 
     def apply(
         self, backups: Iterable[BackupInfo], protect: Iterable[str] = (), *, now: float | None = None

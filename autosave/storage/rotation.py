@@ -107,7 +107,8 @@ class PruneResult:
     """Remaining backups, newest first."""
     dropped_by_size: int = 0
     """Backups the retention tiers wanted that were deleted to stay within the
-    size limit (see :attr:`~..core.retention.RetentionPlan.dropped_by_size`)."""
+    size limit (see :attr:`~..core.retention.RetentionPlan.dropped_by_size`).
+    Only backups that are actually gone count, not ones whose deletion failed."""
 
 
 def _template(naming: str | NamingTemplate) -> NamingTemplate:
@@ -652,7 +653,8 @@ def prune_backups(
             failed.append((backup.path, _reason(exc)))
             continue
         deleted.append(backup.path)
-    return PruneResult(deleted=tuple(deleted), failed=tuple(failed), kept=plan.keep, dropped_by_size=plan.dropped_by_size)
+    dropped_by_size = sum(1 for path in deleted if path in plan.size_dropped)
+    return PruneResult(deleted=tuple(deleted), failed=tuple(failed), kept=plan.keep, dropped_by_size=dropped_by_size)
 
 
 def _backup_name_test(src_name: str, naming: str | NamingTemplate) -> Callable[[str], bool]:

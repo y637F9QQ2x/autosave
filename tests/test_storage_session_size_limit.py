@@ -127,3 +127,52 @@ def test_real_pruning_reports_the_size_limit(database, clock, wall, fake_ops, mo
     location = session.location()
     assert len(list_backups(location.directory, location.name, session_module.AutosaveConfig().naming)) == 1
     assert session.status_with_inventory().size_limited == 1
+
+
+def test_the_reach_ignores_the_old_as_opened_backup(database, clock, wall, fake_ops, monkeypatch):
+    """The protected as-opened backup is days older than the history the limit shortened."""
+    baseline = BackupInfo("/b/opened", 10, OLDEST - 5 * 86400)
+    kept = (BackupInfo("/b/new", 10, OLDEST + 120), BackupInfo("/b/mid", 10, OLDEST + 60), BackupInfo("/b/old", 10, OLDEST))
+    scripted(monkeypatch, [result(2, kept=kept + (baseline,)), result(0), result(1, kept=(baseline,))])
+    session = AutosaveSession(
+        fake_ops(str(database)),
+        AutosaveConfig(baseline_backup=False),
+        name="sample.exe.bndb",
+        automatic=True,
+        clock=clock,
+        wall_clock=wall,
+        baseline="/b/opened",
+    )
+    events = save(session, wall)
+    assert [event.message for event in events if event.kind == "size_limited"] == [
+        "Autosave removed 2 backups of sample.exe.bndb that the retention settings would keep, to stay "
+        "within the backup size limit (2048.0 MiB); apart from the as-opened backup, the kept history "
+        "reaches back only to 2027-01-15 08:00:00 UTC."
+    ]
+    save(session, wall)
+    events = save(session, wall)
+    # Only the as-opened backup is left: no history reach to report.
+    assert [event.message for event in events if event.kind == "size_limited"] == [
+        "Autosave removed 1 backup of sample.exe.bndb that the retention settings would keep, to stay "
+        "within the backup size limit (2048.0 MiB)."
+    ]
+
+
+def test_failed_deletes_are_not_reported_as_size_limited(database, clock, wall, fake_ops, monkeypatch):
+    """End to end: when the size limit's deletions fail, nothing was removed, so no warning."""
+    session = make(fake_ops(str(database)), clock, wall, max_backup_mib=1)
+    size = database.stat().st_size
+
+    def tiny_limit(directory, name, naming, policy, **kwargs):
+        return prune_backups(directory, name, naming, dataclasses.replace(policy, max_total_bytes=size + size // 2), **kwargs)
+
+    def refuse(path):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(session_module, "prune_backups", tiny_limit)
+    save(session, wall)
+    monkeypatch.setattr(session_module.os, "remove", refuse)
+    events = save(session, wall)
+    kinds = [event.kind for event in events]
+    assert "prune_failed" in kinds and "size_limited" not in kinds
+    assert session.status.size_limited == 0

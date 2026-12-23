@@ -53,6 +53,15 @@ def test_unwanted_backups_are_not_counted_as_dropped_by_size():
     plan = RetentionPolicy(max_count=4, max_total_bytes=2 * MIB).plan(backups)
     # Four wanted, two fit: two dropped by size; the other two were never wanted.
     assert len(plan.keep) == 2 and len(plan.delete) == 4 and plan.dropped_by_size == 2
+    assert plan.size_dropped == {"/b/120", "/b/180"}
+
+
+def test_size_dropped_names_exactly_the_counted_backups():
+    backups = [backup(0, 3 * MIB, "/b/new"), backup(60), backup(120), backup(180)]
+    plan = RetentionPolicy(max_count=3, max_total_bytes=3 * MIB).plan(backups, protect=["/b/new"])
+    assert plan.size_dropped == {"/b/60", "/b/120"} and len(plan.size_dropped) == plan.dropped_by_size
+    assert plan.size_dropped <= {b.path for b in plan.delete}
+    assert RetentionPolicy(max_count=2).plan(backups).size_dropped == frozenset()
 
 
 def test_protected_backups_take_the_room_and_are_not_counted():
