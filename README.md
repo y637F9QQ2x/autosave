@@ -346,9 +346,13 @@ coverage. CI runs the suite on Linux and Windows with Python 3.10 through 3.13.
 
 ## License
 
-No third-party code or data is bundled. The tests create every database they
-use, and the stand-ins for Binary Ninja in `tests/fake_binaryninja` were written
-for these tests; they reproduce only the names, signatures and enum values of the
-public Binary Ninja Python API (Vector 35, MIT license) that Autosave uses.
+No third-party code or data is bundled, with one exception:
+`.github/workflows/release.yml` is the release workflow template of Vector35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License), copied
+unmodified as its header invites plugin authors to do. The tests create every
+database they use, and the stand-ins for Binary Ninja in `tests/fake_binaryninja`
+were written for these tests; they reproduce only the names, signatures and enum
+values of the public Binary Ninja Python API (Vector 35, MIT license) that
+Autosave uses.
 
 MIT, see [LICENSE](LICENSE).
