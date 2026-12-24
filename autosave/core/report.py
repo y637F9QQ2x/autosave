@@ -1,8 +1,8 @@
 """The status report shown by the "Show Status" command (Markdown and plain text).
 
 Times are relative to now and in local time ("3 min ago (18:30:45)"), so the
-user sees how much unsaved work an autosave covers. Backup file names keep UTC,
-which sorts correctly everywhere.
+user can judge how much work since the last autosave is at risk. Backup file
+names keep UTC, which sorts correctly everywhere.
 """
 
 from __future__ import annotations
