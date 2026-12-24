@@ -191,7 +191,7 @@ private copy, which is checked like every backup.
 A backup waits about 30 seconds at most while another connection (Binary Ninja
 saving, or another program) keeps the database locked, and gives up if the
 database changes so often that the copy has to start over more than 20 times. It
-then fails ("the last one failed" in Show Status), nothing is deleted, and the
+then fails ("Show Status" reports "the last one failed"), nothing is deleted, and the
 next backup tries again; autosaving of the other open files goes on in the
 meantime.
 
@@ -209,7 +209,7 @@ then renamed, so a backup is either complete or absent.
 No copy is made when it would leave less free space on the drive than the
 database's size (at least 64 MiB), so a backup never takes the space Binary Ninja
 needs for its next save. Autosave logs a warning and reports the skipped copy in
-Show Status. Here and for the size limit below, a database's size includes its
+"Show Status". Here and for the size limit below, a database's size includes its
 write-ahead log (`<database>-wal`), whose changes end up in the copy too.
 
 #### Which backups are kept
@@ -231,10 +231,10 @@ hour by hour and the last week day by day (at most 41 files).
 `autosave.maxBackupSizeMiB` (default: 2048 MiB) limits the total size of the kept
 backups: when it is reached, the oldest backups go first, so a large database may
 keep a much shorter history than the settings above ask for; a warning in the log
-and in Show Status points this out. The newest backup and the one from before the
+and in "Show Status" points this out. The newest backup and the one from before the
 first autosave are always kept, even when together they exceed the limit. A
 database larger than the limit on its own gets no backups at all; Autosave logs
-this once and lists it in Show Status.
+this once and lists it in "Show Status".
 
 #### What Autosave deletes
 
@@ -281,7 +281,7 @@ the earlier states.
 * Automatic autosaving needs the user interface: Autosave learns about opened and
   closed files from it. In headless scripts nothing is autosaved automatically. If
   the notifications cannot be subscribed to, Autosave stays off and says so in the
-  log and in Show Status.
+  log and in "Show Status".
 * Saves run on Binary Ninja's main thread, so the user interface is busy while one
   runs.
 * Backups of saves made outside Autosave are made only for files Autosave is
