@@ -24,14 +24,14 @@ All commands are in `Plugins > Autosave`:
 
 | Command | What it does |
 | --- | --- |
-| Enable for This File | Start autosaving the current file (needed when `autosave.enabled` is off). Also undoes a Disable for This File that was kept for later openings. Warns when the file cannot be saved yet. |
+| Enable for This File | Start autosaving the current file (needed when `autosave.enabled` is off). Also undoes a "Disable for This File" that was kept for later openings. Warns when the file cannot be saved yet. |
 | Disable for This File | Stop autosaving the current file until it is closed. It then asks whether to keep the file off when it is opened again; that choice is stored in the file's database (see [Limitations](#limitations)). |
 | Save and Back Up Now | Save the current file's database now and back it up (when backups are on). The outcome is shown in a message box. |
 | Show Status | A report of every autosaved file: state, next save, last save, backups made and kept, the backup folder, last problem. |
-| Pause All Files | Stop saving and backing up every file (including files opened later) until Resume All Files or until Binary Ninja restarts. Save and Back Up Now still works. |
-| Resume All Files | Undo Pause All Files. |
+| Pause All Files | Stop saving and backing up every file (including files opened later) until "Resume All Files" or until Binary Ninja restarts. "Save and Back Up Now" still works. |
+| Resume All Files | Undo "Pause All Files". |
 | Open Backup Folder | Show the folder with the current file's backups in the system file manager. |
-| Restore a Backup... | Save a chosen backup of the current file as a new database and open it (see [Restoring a backup](#restoring-a-backup)). |
+| Restore a Backup... | Save a chosen backup of the current file as a new database, then offer to open it (see [Restoring a backup](#restoring-a-backup)). |
 
 ## Settings
 
@@ -44,11 +44,11 @@ open file, and a database or project from someone else cannot change them: it
 cannot send your backups elsewhere (to a network share, say), make them use more
 space, or turn autosaving on for itself. A folder you set yourself may be
 anywhere, a network folder included. To keep one file from being autosaved, use
-Disable for This File and keep it off when it is opened again.
+"Disable for This File" and keep it off when it is opened again.
 
 | Setting | Title | Default | Meaning |
 | --- | --- | --- | --- |
-| `autosave.enabled` | Start Automatically | on | Autosave every file opened in the user interface. Turning it off also stops autosaving the open files it started; files enabled with Enable for This File keep autosaving. Turning it back on picks up open files as soon as you work in them. |
+| `autosave.enabled` | Start Automatically | on | Autosave every file opened in the user interface. Turning it off also stops autosaving the open files it started; files enabled with "Enable for This File" keep autosaving. Turning it back on picks up open files as soon as you work in them. |
 | `autosave.intervalSeconds` | Save Delay (Seconds) | 300 | Seconds between the first unsaved change and the save (30 to 86400). |
 | `autosave.maxDeferSeconds` | Longest Postponement During Analysis (Seconds) | 1800 | Longest postponement while analysis runs; 0 waits for idle analysis (0 to 86400). |
 | `autosave.createDatabase` | Create Missing Databases | off | Create `<file>.bndb` for modified files that have no database (never overwrites). |
@@ -81,7 +81,7 @@ back to the default; both are reported in the log.
   your home folder.
 * Files in projects: see [Files in projects](#files-in-projects).
 
-Open Backup Folder shows the folder of the current file.
+"Open Backup Folder" shows the folder of the current file.
 
 ### Backup names
 
@@ -99,7 +99,7 @@ templates that produce reserved names such as `CON`. A database whose name would
 start such a name (for example `aux.bndb` or `con.exe.bndb`) gets backups named
 `_aux.<time>.bndb` and `_con.exe.<time>.bndb`. The default produces names like
 `sample.exe.20261129T173045.123Z.bndb`. Names use UTC so they sort correctly
-everywhere; Show Status and Restore a Backup... show local times. A new backup
+everywhere; "Show Status" and "Restore a Backup..." show local times. A new backup
 is always named later than the existing ones, even if the system clock was turned
 back (by up to an hour), so names stay unique and in order. Only files whose names
 match the current template are considered backups; after changing the template,
@@ -148,7 +148,7 @@ cancelled there; a save is never interrupted halfway.
 
 #### When a backup is made
 
-A backup is made after every autosave, after Save and Back Up Now, and after you
+A backup is made after every autosave, after "Save and Back Up Now", and after you
 save the file yourself (`File > Save`, or a script that saves it): the user
 interface reports such saves, and as a fallback Autosave notices when the
 database file changes without it.
@@ -247,14 +247,14 @@ directly inside their folder; links are never followed.
 
 Saving a binary that has no database yet needs a file name, so by default
 Autosave leaves such a file alone and logs once that it has no database yet.
-After you save it once (`File > Save`), Autosave takes over. Enable for This
-File and Save and Back Up Now report the missing database in a message box.
+After you save it once (`File > Save`), Autosave takes over. "Enable for
+This File" and "Save and Back Up Now" report the missing database in a message box.
 
 With `autosave.createDatabase` turned on, Autosave instead creates `<file>.bndb`
 next to the binary the first time it saves. It never overwrites an existing file:
 if `<file>.bndb` already exists (checked again right before writing), it logs a
-warning and leaves that file as it is. Files that belong to a project or were
-extracted from a container never get a created database.
+warning and leaves that file as it is. No database is ever created for files
+that belong to a project or were extracted from a container.
 
 ### Files in projects
 
@@ -286,17 +286,18 @@ the earlier states.
   runs.
 * Backups of saves made outside Autosave are made only for files Autosave is
   autosaving.
-* Disable for This File lasts until the file is closed unless you choose to keep
+* "Disable for This File" lasts until the file is closed unless you choose to keep
   the file off when it is opened again. That choice is kept in the file's own
   metadata (`autosave.state`), so it reaches the database only when the file is
   next saved (Binary Ninja then counts the file as changed), and it travels with
-  the database. Enable for This File removes it again. A database can use it
+  the database. "Enable for This File" removes it again. A database can use it
   only to keep itself from being autosaved, never to turn autosaving on.
 * Earlier versions of Autosave let Binary Ninja copy some of its settings into
   each file's database when the file was first opened. Such copies are ignored:
   every setting is read from your user settings.
-* On Linux and macOS, a backup that meets one of Binary Ninja's transactions
-  fails, and the next one tries again (see [Linux and macOS](#linux-and-macos)).
+* On Linux and macOS, a database is not backed up while one of Binary Ninja's
+  transactions is changing it (the backup fails and the next one tries again;
+  see [Linux and macOS](#linux-and-macos)).
   If Binary Ninja happens to be writing the database when Autosave closes the
   file descriptor it keeps on it, Binary Ninja's locks on the file are released
   early.
