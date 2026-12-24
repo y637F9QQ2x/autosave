@@ -77,8 +77,8 @@ def test_long_names_are_shortened(tmp_path):
 
 def test_long_names_that_differ_only_at_the_end_get_their_own_folders(tmp_path):
     """Shortened alike, they would share a folder and prune each other's backups."""
-    first = tmp_path / ("漢" * 69 + "一.bndb")  # 70 CJK characters: 210 bytes in UTF-8
-    second = tmp_path / ("漢" * 69 + "二.bndb")
+    first = tmp_path / ("\u6f22" * 69 + "\u4e00.bndb")  # 70 CJK characters: 210 bytes in UTF-8
+    second = tmp_path / ("\u6f22" * 69 + "\u4e8c.bndb")
     folders = [default_backup_dir(str(path)) for path in (first, second)]
     assert folders[0] != folders[1]
     for path, folder in zip((first, second), folders):
@@ -90,7 +90,7 @@ def test_long_names_that_differ_only_at_the_end_get_their_own_folders(tmp_path):
     # Names that fit keep exactly "<name>.backups", as before.
     fits = tmp_path / ("x" * (MAX_COMPONENT_BYTES - len(BACKUP_DIR_SUFFIX)))
     assert default_backup_dir(str(fits)) == str(tmp_path / (fits.name + BACKUP_DIR_SUFFIX))
-    assert default_backup_dir(str(tmp_path / "漢.bndb")) == str(tmp_path / ("漢.bndb" + BACKUP_DIR_SUFFIX))
+    assert default_backup_dir(str(tmp_path / "\u6f22.bndb")) == str(tmp_path / ("\u6f22.bndb" + BACKUP_DIR_SUFFIX))
 
 
 @pytest.mark.parametrize("bad", ["", "   ", "a\x00b", "x" * 40000])

@@ -643,10 +643,10 @@ def test_backup_choices_can_be_shown_for_any_database_name(load_plugin):
     """Binary Ninja encodes each choice as Latin-1; backups told apart by their file
     name must still be offered when the database name is outside Latin-1."""
     plugin = load_plugin()
-    folder = os.path.join("x", "解析.bndb.backups")
+    folder = os.path.join("x", "\u89e3\u6790.bndb.backups")
     backups = [
-        plugin.BackupInfo(os.path.join(folder, "解析.20270115T080000.001Z.bndb"), 8192, 1_800_000_000.4),
-        plugin.BackupInfo(os.path.join(folder, "解析.20270115T080000.000Z.bndb"), 8192, 1_800_000_000.2),
+        plugin.BackupInfo(os.path.join(folder, "\u89e3\u6790.20270115T080000.001Z.bndb"), 8192, 1_800_000_000.4),
+        plugin.BackupInfo(os.path.join(folder, "\u89e3\u6790.20270115T080000.000Z.bndb"), 8192, 1_800_000_000.2),
     ]
     choices = plugin._backup_choices(backups, 1_800_000_060.0, None)
     for choice in choices:
